@@ -246,19 +246,19 @@ logger = logging.getLogger('UCampusBot')
 def _load_runtime_dependencies():
     """Load browser and scoring dependencies after first-run setup is handled."""
     global ActionChains, By, EC, Keys, WebDriverWait
-    global InvalidSessionIdException, NoSuchDriverException, NoSuchElementException
+    global InvalidSessionIdException, NoSuchDriverException, NoSuchElementException, NoSuchWindowException
     global SessionNotCreatedException, StaleElementReferenceException, TimeoutException
     global WebDriverException, driver_api, quit_driver
     if os.environ.get('UNIPUS_ANDROID') == '1':
         from unipus_helper.android_selenium import (
             ActionChains, By, EC, Keys, WebDriverWait,
-            InvalidSessionIdException, NoSuchDriverException, NoSuchElementException,
+            InvalidSessionIdException, NoSuchDriverException, NoSuchElementException, NoSuchWindowException,
             SessionNotCreatedException, StaleElementReferenceException,
             TimeoutException, WebDriverException,
         )
     else:
         from selenium.common.exceptions import (InvalidSessionIdException, NoSuchDriverException,
-                                                NoSuchElementException, TimeoutException,
+                                                NoSuchElementException, NoSuchWindowException, TimeoutException,
                                                 StaleElementReferenceException,
                                                 SessionNotCreatedException, WebDriverException)
         from selenium.webdriver.common.action_chains import ActionChains
@@ -2311,6 +2311,7 @@ return (function (root) {
     name: name,
     index: index,
     total: total,
+    slideCount: wrapper.querySelectorAll('.swiper-slide:not(.swiper-slide-duplicate)').length,
     hasButton: !!button,
     recording: !!(button && button.querySelector('svg rect[fill="currentColor"]')),
     recordings: recordings
@@ -2331,14 +2332,14 @@ return (function (root, reset) {
   const move = function (inst) {
     const method = reset ? 'slideTo' : 'slideNext';
     if (!inst || typeof inst[method] !== 'function') { return false; }
-    if (reset) { inst.slideTo(0); } else { inst.slideNext(); }
+    if (reset) { inst.slideTo(0, 0); } else { inst.slideNext(0); }
     return true;
   };
   if (sw && move(sw.swiper)) {
     return 'swiper';
   }
   const btn = !reset && wrapper.querySelector(
-      '.swiper-button-next, [class*="vocNext"], [class*="next-btn"], [class*="nextBtn"]');
+      '.swiper-button-next, .action.next, [class*="vocNext"], [class*="next-btn"], [class*="nextBtn"]');
   if (btn) { btn.click(); return 'button'; }
   for (const key of ['vocSwiper', 'swiper', 'mySwiper']) {
     const inst = window[key];
@@ -3963,7 +3964,8 @@ class DropdownSelectStrategy(QuestionParserStrategy):
             q_type=QuestionType.DROPDOWN_SELECT,
             element=container,
             banked_blanks=blanks,
-            banked_options=banked_options
+            banked_options=banked_options,
+            blank_count=len(blanks)
         )
 
 
@@ -5721,11 +5723,28 @@ class AnswerExecutor:
                 break
             word = (info.get('word') or '').strip()
             ok = self._record_vocab_card(q, info)
+            if not ok and not self.stop_requested.is_set():
+                print(f"\t词汇跟读 [{index}/{total}] {word} 首次失败，重试一次...")
+                if not self.stop_requested.wait(0.5):
+                    retry_info = self._wait_vocab_card(q, index)
+                    if retry_info and retry_info.get('recording'):
+                        retry_info = self._stop_vocab_recording_if_active(q, retry_info)
+                        if retry_info:
+                            retry_info = self._wait_vocab_card(q, index)
+                    if retry_info and not retry_info.get('recording'):
+                        ok = self._record_vocab_card(q, retry_info)
+                        info = retry_info
             print(f"\t词汇跟读 [{index}/{total}] {word} -> {'OK' if ok else '失败'}")
             if not ok or self.stop_requested.is_set():
                 break
             done += 1
             if index == total:
+                if int(info.get('slideCount') or 0) > total:
+                    try:
+                        self.driver.execute_script(VOCAB_NEXT_JS, q.element)
+                        self.stop_requested.wait(1.5)
+                    except Exception:
+                        pass
                 break
 
             try:
@@ -5738,6 +5757,29 @@ class AnswerExecutor:
 
         print(f"\t词汇跟读完成 {done}/{total} 张")
         return done == total and not self.stop_requested.is_set()
+
+    def _stop_vocab_recording_if_active(self, q: Question, info: Optional[Dict] = None) -> Optional[Dict]:
+        current = info
+        if current is None:
+            try:
+                current = self.driver.execute_script(VOCAB_CARD_JS, q.element) or {}
+            except Exception:
+                return None
+        if not current.get('recording'):
+            return current
+        buttons = self._vocab_record_buttons(q)
+        if buttons:
+            WebDriverHelper.safe_click(self.driver, buttons[0])
+        for _ in range(12):
+            if self.stop_requested.wait(0.25):
+                return None
+            try:
+                latest = self.driver.execute_script(VOCAB_CARD_JS, q.element) or {}
+            except Exception:
+                return None
+            if latest and not latest.get('recording'):
+                return latest
+        return current
 
     def _wait_vocab_card(self, q: Question, index: int) -> Optional[Dict]:
         for _ in range(24):
@@ -6734,6 +6776,39 @@ class AnswerExecutor:
 
         return result
 
+    @staticmethod
+    def _resolve_dropdown_choice(ans: str, blank: Dict[str, Any]) -> Tuple[str, int]:
+        """把字母型答案映射为下拉选项文本与序号；非字母答案原样返回。
+
+        官方答案接口对下拉题返回的是选项字母（A/B/C），而下拉菜单里展示的是
+        选项文本（如 /s/、/z/、/ɪz/），需要按选项顺序换算。
+        """
+        text = (ans or '').strip()
+        options = [str(opt).strip() for opt in (blank.get('options') or [])
+                   if str(opt).strip()]
+        for index, opt in enumerate(options):
+            if opt == text:
+                return opt, index
+        letter = ''
+        body = ''
+        if re.fullmatch(r'[A-Za-z]', text):
+            letter = text.upper()
+        else:
+            match = re.match(r'^([A-Za-z])\s*[.、:：)）]\s*(.+)$', text)
+            if match:
+                letter = match.group(1).upper()
+                body = match.group(2).strip()
+        if body:
+            for index, opt in enumerate(options):
+                if opt.casefold() == body.casefold():
+                    return opt, index
+        if letter:
+            index = ord(letter) - ord('A')
+            if 0 <= index < len(options):
+                return options[index], index
+            return (body, index) if body else ('', index)
+        return text, -1
+
     def _fill_dropdown_select(self, q: Question, answer: str) -> bool:
         answers = self._parse_banked_answer(answer, len(q.banked_blanks))
         if (not q.banked_blanks or len(answers) != len(q.banked_blanks)
@@ -6749,7 +6824,11 @@ class AnswerExecutor:
                 continue
 
             try:
-                print(f"      空{i + 1}: '{ans}'")
+                expected, option_index = self._resolve_dropdown_choice(ans, blank)
+                if expected and expected != ans:
+                    print(f"      空{i + 1}: '{ans}' -> 选项 '{expected}'")
+                else:
+                    print(f"      空{i + 1}: '{ans}'")
                 select_wrapper = blank['element']
 
                 self.driver.execute_script(
@@ -6789,64 +6868,110 @@ class AnswerExecutor:
 
                 if not dropdown_menu:
                     print(f"         下拉菜单未出现，尝试备选方案")
-                    if self._force_select_by_js(select_wrapper, ans):
+                    display_value = expected or (ans if option_index < 0 else "")
+                    if display_value and self._force_select_by_js(select_wrapper, display_value):
                         success_count += 1
                     continue
 
-                option_selectors = [
-                    f'.ant-dropdown-menu-item:contains("{ans}")',
-                    f'.ant-select-item-option:contains("{ans}")',
-                    f'.ant-dropdown-menu-item[title="{ans}"]',
-                    '//li[contains(@class,"ant-dropdown-menu-item") and contains(text(),"{}")]'.format(ans),
-                    '//div[contains(@class,"ant-select-item-option-content") and contains(text(),"{}")]'.format(ans)
-                ]
-
+                target_text = expected or (ans if option_index < 0 else "")
+                clicked_label = ""
                 option_clicked = False
 
-                for selector in option_selectors[:3]:
-                    try:
-                        options = self.driver.find_elements(By.CSS_SELECTOR,
-                                                            selector.replace(f':contains("{ans}")', ''))
-                        for opt in options:
-                            if ans.lower() in opt.text.lower() and opt.is_displayed():
+                if target_text:
+                    option_selectors = [
+                        f'.ant-dropdown-menu-item:contains("{target_text}")',
+                        f'.ant-select-item-option:contains("{target_text}")',
+                        f'.ant-dropdown-menu-item[title="{target_text}"]',
+                        '//li[contains(@class,"ant-dropdown-menu-item") and contains(text(),"{}")]'.format(target_text),
+                        '//div[contains(@class,"ant-select-item-option-content") and contains(text(),"{}")]'.format(target_text)
+                    ]
+
+                    def _pick_matching_option(candidates):
+                        target_lower = target_text.lower()
+                        visible = [opt for opt in candidates if opt.is_displayed()]
+                        for exact in (True, False):
+                            for opt in visible:
+                                label = (opt.text or '').strip()
+                                if not label:
+                                    continue
+                                label_lower = label.lower()
+                                if (label_lower == target_lower) if exact else (target_lower in label_lower):
+                                    return opt, label
+                        return None, ""
+
+                    for selector in option_selectors[:3]:
+                        try:
+                            options = self.driver.find_elements(
+                                By.CSS_SELECTOR,
+                                selector.replace(f':contains("{target_text}")', ''))
+                            opt, label = _pick_matching_option(options)
+                            if opt is not None:
                                 ActionChains(self.driver).move_to_element(opt).click().perform()
-                                print(f"         点击选项: {opt.text[:20]}")
+                                print(f"         点击选项: {label[:20]}")
+                                clicked_label = label
                                 option_clicked = True
                                 break
-                        if option_clicked:
-                            break
-                    except Exception as e:
-                        continue
+                        except Exception:
+                            continue
 
-                if not option_clicked:
-                    try:
-                        for opt in self.driver.find_elements(
+                    if not option_clicked:
+                        try:
+                            opt, label = _pick_matching_option(self.driver.find_elements(
                                 By.CSS_SELECTOR,
                                 '[role="option"], .ant-select-item-option, '
-                                '.ant-dropdown-menu-item, li[class*="option"]'):
-                            if not opt.is_displayed():
-                                continue
-                            label = (opt.text or '').strip()
-                            if label and (label.lower() == ans.lower()
-                                          or ans.lower() in label.lower()):
+                                '.ant-dropdown-menu-item, li[class*="option"]'))
+                            if opt is not None:
                                 ActionChains(self.driver).move_to_element(opt).click().perform()
                                 print(f"         通用候选项点击: {label[:20]}")
+                                clicked_label = label
                                 option_clicked = True
+                        except Exception:
+                            pass
+
+                    if not option_clicked:
+                        for xpath in option_selectors[3:]:
+                            try:
+                                option = self.driver.find_element(By.XPATH, xpath)
+                                if option.is_displayed():
+                                    ActionChains(self.driver).move_to_element(option).click().perform()
+                                    print(f"         XPath点击选项")
+                                    clicked_label = (option.text or '').strip()
+                                    option_clicked = True
+                                    break
+                            except Exception:
+                                continue
+
+                if not option_clicked and option_index >= 0:
+                    try:
+                        scope = None
+                        try:
+                            scope = dropdown_menu.find_element(
+                                By.XPATH,
+                                './self::*[not(self::li) and (contains(@class, "dropdown") or @role="listbox")]'
+                                ' | ./ancestor::*[contains(@class, "dropdown") or @role="listbox"][1]')
+                        except Exception:
+                            scope = None
+                        visible_options = []
+                        roots = [scope, self.driver] if scope is not None else [self.driver]
+                        for root in roots:
+                            for opt in root.find_elements(
+                                    By.CSS_SELECTOR,
+                                    '[role="option"], .ant-select-item-option, '
+                                    '.ant-dropdown-menu-item, li[class*="option"]'):
+                                if opt.is_displayed() and opt not in visible_options:
+                                    visible_options.append(opt)
+                            if visible_options:
                                 break
+                        if 0 <= option_index < len(visible_options):
+                            option = visible_options[option_index]
+                            ActionChains(self.driver).move_to_element(option).click().perform()
+                            clicked_label = (option.text or '').strip()
+                            print(f"         按序号点击选项: {clicked_label[:20]}")
+                            option_clicked = True
+                        else:
+                            print(f"         选项序号 {option_index + 1} 超出菜单范围")
                     except Exception:
                         pass
-
-                if not option_clicked:
-                    for xpath in option_selectors[3:]:
-                        try:
-                            option = self.driver.find_element(By.XPATH, xpath)
-                            if option.is_displayed():
-                                ActionChains(self.driver).move_to_element(option).click().perform()
-                                print(f"         XPath点击选项")
-                                option_clicked = True
-                                break
-                        except:
-                            continue
 
                 if option_clicked:
                     time.sleep(0.5)
@@ -6855,20 +6980,22 @@ class AnswerExecutor:
                         answer_text_elem = select_wrapper.find_element(
                             By.CSS_SELECTOR, '.user-answer-text, .ant-select-selection-item')
                         displayed_text = answer_text_elem.text.strip()
+                        verify_text = expected or clicked_label or (ans if option_index < 0 else "")
 
-                        if ans.lower() in displayed_text.lower():
+                        if verify_text and verify_text.lower() in displayed_text.lower():
                             print(f"         验证成功，显示文本: {displayed_text[:20]}")
                             success_count += 1
                         else:
                             print(f"         视觉反馈异常，文本: {displayed_text[:20]}")
-                            self._sync_react_state(select_wrapper, ans)
+                            self._sync_react_state(select_wrapper, verify_text or ans)
 
                     except Exception as e:
                         print(f"         验证失败: {str(e)[:50]}")
 
                 else:
                     print(f"         未找到选项 '{ans}'")
-                    if self._force_select_by_js(select_wrapper, ans):
+                    display_value = expected or (ans if option_index < 0 else "")
+                    if display_value and self._force_select_by_js(select_wrapper, display_value):
                         success_count += 1
 
             except Exception as e:
@@ -9766,12 +9893,15 @@ class VideoHandler(ContentHandler):
         except Exception:
             return False
 
+    STALL_ABORT_SECONDS = 90.0
+
     def _wait_for_video_complete(self, video, duration: float):
         max_wait = (duration / 2 + 30) if duration and duration > 0 else 60
         start_time = time.time()
         last_progress = 0
         last_current = None
         stall_since = None
+        hard_stall_since = start_time
         popup_paused_total = 0.0
         max_popup_wait = 300.0
         popup_pause_start = None
@@ -9792,6 +9922,7 @@ class VideoHandler(ContentHandler):
                 popup_paused_total += min(now - popup_pause_start, max(0.0, max_popup_wait - popup_paused_total))
                 popup_pause_start = None
                 stall_since = now
+                hard_stall_since = now
 
             if now - start_time - popup_paused_total >= max_wait:
                 break
@@ -9800,40 +9931,48 @@ class VideoHandler(ContentHandler):
                 if self.stop_requested.is_set() or self.stop_monitoring.is_set():
                     break
 
-                current = self.driver.execute_script("return arguments[0].currentTime;", video)
-                ended = self.driver.execute_script("return arguments[0].ended;", video)
+                state = self.driver.execute_script(
+                    "const v = arguments[0]; return {current: v.currentTime, ended: !!v.ended, duration: Number.isFinite(v.duration) ? v.duration : 0};",
+                    video,
+                )
+                if not isinstance(state, dict):
+                    break
+                current = state.get('current')
+                ended = bool(state.get('ended'))
 
                 if ended:
                     print(f"       视频播放完成")
                     return True
 
                 if not duration or duration <= 0:
-                    try:
-                        detected = self.driver.execute_script("return arguments[0].duration;", video)
-                        if isinstance(detected, (int, float)) and detected > 0:
-                            duration = float(detected)
-                            max_wait = duration / 2 + 30
-                    except Exception:
-                        pass
+                    detected = state.get('duration')
+                    if isinstance(detected, (int, float)) and detected > 0:
+                        duration = float(detected)
+                        max_wait = duration / 2 + 30
 
                 if last_current is None or current != last_current:
                     last_current = current
                     stall_since = now
-                elif stall_since is not None and now - stall_since >= 3:
-                    if handling_popup is None or not handling_popup.is_set():
-                        popup = None
-                        try:
-                            popup = self._find_popup_question()
-                        except Exception:
+                    hard_stall_since = now
+                else:
+                    if (handling_popup is None or not handling_popup.is_set()) and now - hard_stall_since >= self.STALL_ABORT_SECONDS:
+                        print("      视频播放连续停滞超过 90 秒，提前结束当前任务（已保留勾选）")
+                        return False
+                    if stall_since is not None and now - stall_since >= 3:
+                        if handling_popup is None or not handling_popup.is_set():
                             popup = None
-                        if not (popup and popup.is_displayed()):
-                            if self._resume_video_if_paused(video):
-                                print("      检测到视频已暂停，已尝试恢复播放")
-                    stall_since = now
+                            try:
+                                popup = self._find_popup_question()
+                            except Exception:
+                                popup = None
+                            if not (popup and popup.is_displayed()):
+                                if self._resume_video_if_paused(video):
+                                    print("      检测到视频已暂停，已尝试恢复播放")
+                        stall_since = now
 
                 elapsed = int(time.time() - start_time - popup_paused_total)
                 if elapsed - last_progress >= 5:
-                    print(f"      播放进度: {int(current)}/{int(duration)} 秒")
+                    print(f"      播放进度: {int(current or 0)}/{int(duration)} 秒")
                     last_progress = elapsed
 
                 if self.stop_requested.wait(0.5):
@@ -9941,11 +10080,28 @@ class FlashcardHandler(ContentHandler):
 
 PAGE_SCORE_JS = r"""
     const clean = t => (t || '').replace(/\s+/g, ' ').trim();
-    const visible = e => !!(e && e.getClientRects().length);
-    const body = clean(document.body.innerText);
+    const visible = e => {
+        if (!e || !e.getClientRects().length) return false;
+        const style = window.getComputedStyle ? window.getComputedStyle(e) : null;
+        return !style || (style.visibility !== 'hidden' && style.visibility !== 'collapse');
+    };
+    const ignoreSel = 'nav, header, script, style, [class*="slider-menu"], [class*="pc-menu"], '
+                    + '[class*="break-crumb"], [class*="breadcrumb"], [class*="pc-header"]';
+    const texts = [];
+    if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            const parent = node.parentElement;
+            if (!parent || !visible(parent) || parent.closest(ignoreSel)) continue;
+            const t = (node.nodeValue || '').trim();
+            if (t) texts.push(t);
+        }
+    }
+    const body = clean(texts.join(' '));
 
-    const summary = body.match(/(?:得分|成绩|分数|总分)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)/)
-                 || body.match(/(\d{1,3}(?:\.\d+)?)\s*分/);
+    const summary = body.match(/(?:最终得分|本次得分|得分|成绩|分数|总分)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)(?:\s*分)?(?![\u4e00-\u9fffA-Za-z0-9.])/)
+                 || body.match(/(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*分(?![\u4e00-\u9fffA-Za-z0-9])/);
     if (summary) return parseFloat(summary[1]);
     const scores = [];
     for (const el of document.querySelectorAll('.score_layout')) {
@@ -10368,6 +10524,46 @@ class AISolver:
             ))
         return False
 
+    @staticmethod
+    def _is_window_closed_error(exc: Exception) -> bool:
+        if isinstance(exc, NoSuchWindowException):
+            return True
+        if isinstance(exc, WebDriverException):
+            msg = str(exc).lower()
+            return any(token in msg for token in (
+                'no such window', 'target window already closed', 'web view not found',
+            ))
+        return False
+
+    @staticmethod
+    def _is_driver_timeout_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        if isinstance(exc, TimeoutException):
+            return 'receiving message from renderer' in msg or 'script timeout' in msg
+        return type(exc).__name__ in ('ReadTimeoutError', 'TimeoutError') or 'read timed out' in msg
+
+    def _ensure_active_window(self) -> bool:
+        try:
+            _ = self.driver.current_window_handle
+            _ = self.driver.current_url
+            return True
+        except Exception as exc:
+            if not self._is_window_closed_error(exc):
+                raise
+        try:
+            handles = list(self.driver.window_handles or [])
+        except Exception:
+            return False
+        for handle in reversed(handles):
+            try:
+                self.driver.switch_to.window(handle)
+                _ = self.driver.current_url
+                print("  检测到当前标签页已关闭，已自动切换到存活标签页继续")
+                return True
+            except Exception:
+                continue
+        return False
+
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
                               on_task_skipped: Optional[Callable[[Dict], None]] = None):
@@ -10384,12 +10580,18 @@ class AISolver:
         self._accuracy_controller().reset()
 
         course_home_url = selected_tabs[0].get('_directory_url') if selected_tabs else ''
-        course_home_url = course_home_url or self.driver.current_url
+        if not course_home_url:
+            try:
+                if self._ensure_active_window():
+                    course_home_url = self.driver.current_url
+            except Exception:
+                course_home_url = ''
 
         done_count = 0
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
         aborted = False
+        consecutive_driver_timeouts = 0
 
         for task_idx, tab in enumerate(selected_tabs):
             if self._should_stop():
@@ -10401,19 +10603,58 @@ class AISolver:
             try:
                 status = self._process_selected_tab(tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
             except Exception as exc:
-                if AISolver._is_fatal_driver_error(exc):
-                    print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样: {str(exc)[:120]}")
+                if AISolver._is_window_closed_error(exc):
+                    recovered = False
+                    try:
+                        recovered = self._ensure_active_window()
+                    except Exception as recover_exc:
+                        exc = recover_exc
+                    if recovered:
+                        print(f"  当前任务执行中标签页关闭，已切换到存活标签页，保留勾选并继续后续任务: {str(exc)[:120]}")
+                        logger.warning(f"任务执行中途断窗已自愈: {exc}", exc_info=True)
+                        status = 'error'
+                    else:
+                        print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
+                        logger.error(f"浏览器连接中断: {exc}", exc_info=True)
+                        aborted = True
+                        break
+                elif AISolver._is_fatal_driver_error(exc):
+                    print(f"  浏览器连接异常，已中断批量处理；剩余勾选保持原样（请点击「重启浏览器」后继续）: {str(exc)[:120]}")
                     logger.error(f"浏览器连接中断: {exc}", exc_info=True)
                     aborted = True
                     break
-                print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
-                logger.error(f"任务处理异常: {exc}", exc_info=True)
-                status = 'error'
+                elif AISolver._is_driver_timeout_error(exc):
+                    consecutive_driver_timeouts += 1
+                    if consecutive_driver_timeouts >= 2:
+                        print("  浏览器连续响应超时，已中断批量处理；剩余勾选保持原样（请检查页面或点击「重启浏览器」后继续）")
+                        logger.error(f"浏览器连续响应超时中断: {exc}", exc_info=True)
+                        aborted = True
+                        break
+                    print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
+                    logger.error(f"任务处理异常: {exc}", exc_info=True)
+                    status = 'error'
+                else:
+                    print(f"  该任务处理异常，已保留勾选，继续处理剩余任务: {str(exc)[:120]}")
+                    logger.error(f"任务处理异常: {exc}", exc_info=True)
+                    status = 'error'
 
             if status == 'done':
+                consecutive_driver_timeouts = 0
                 self._retry_hint = ''
-                score = self._read_task_score()
-                if score is None and getattr(self, '_last_question_types', set()) & {
+                non_graded_types = {
+                    QuestionType.VIDEO, QuestionType.AUDIO,
+                    QuestionType.VOCABULARY_FLASHCARD, QuestionType.DISCUSSION_BOARD,
+                    QuestionType.SELF_CHECK,
+                }
+                last_types = getattr(self, '_last_question_types', set())
+                skip_score_check = (
+                    tab.get('is_scored') is False
+                    or (tab.get('is_scored') is not True
+                        and bool(last_types)
+                        and last_types <= non_graded_types)
+                )
+                score = None if skip_score_check else self._read_task_score()
+                if not skip_score_check and score is None and last_types & {
                         QuestionType.RECORD, QuestionType.ORAL_ALOUD,
                         QuestionType.MY_VOICE_TEXT}:
                     for _ in range(15):
@@ -10441,13 +10682,26 @@ class AISolver:
                             tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
                     except Exception as exc:
                         logger.error(f"重做任务异常: {exc}", exc_info=True)
+                        if AISolver._is_window_closed_error(exc):
+                            recovered = False
+                            try:
+                                recovered = self._ensure_active_window()
+                            except Exception:
+                                recovered = False
+                            if not recovered:
+                                aborted = True
+                            retry_status = 'error'
+                            break
                         if AISolver._is_fatal_driver_error(exc):
                             aborted = True
                             retry_status = 'error'
                             break
+                        if AISolver._is_driver_timeout_error(exc):
+                            consecutive_driver_timeouts += 1
                         retry_status = 'error'
                     if retry_status != 'done':
                         break
+                    consecutive_driver_timeouts = 0
                     score = self._read_task_score()
 
                 if retry_status != 'done':
@@ -10586,9 +10840,13 @@ class AISolver:
         if self._should_stop():
             return 'stopped'
 
+        self._last_question_types = set()
         self._inline_learning_tried = False
         self._reading_ctx_tried = False
         self._pending_reading_context = None
+
+        if not self._ensure_active_window():
+            raise NoSuchWindowException('target window already closed: 没有可用的浏览器窗口，请点击「重启浏览器」后继续')
 
         if '_element' in tab and tab['_element'] is not None:
             if task_idx > 0 or self.driver.current_url != course_home_url:
@@ -10629,8 +10887,12 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
                 except Exception as e:
+                    if (AISolver._is_window_closed_error(e)
+                            or AISolver._is_fatal_driver_error(e)
+                            or AISolver._is_driver_timeout_error(e)):
+                        raise
                     err_summary = _format_webdriver_error(e, self.driver)
                     print(f"    切换Unit失败: {err_summary}")
                     logger.warning(f"切换Unit失败 ({tab.get('display') or tab_name}): {err_summary}")
@@ -11050,7 +11312,7 @@ class AISolver:
                     target = tabs[unit_idx]
                 if target is None:
                     return False
-                select_course_unit(self.driver, target, self.stop_requested)
+                select_course_unit(self.driver, target, self.stop_requested, settle_timeout=0)
                 return True
 
             if not open_unit():
@@ -11934,7 +12196,7 @@ class AISolver:
             if self._should_stop():
                 return False
             self._harvest_vocabulary()
-            self._last_question_types = {q.q_type for q in questions}
+            self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
             print(f"\n    处理第 {page_num} 页题目...")
             print(f"    找到 {len(questions)} 个可见题目")
 
@@ -12362,6 +12624,8 @@ class AISolver:
         videos = self._publish_play_task_media()
         if videos is None:
             return False
+        if videos:
+            self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO}
         reading = self._publish_read_task()
         if reading is None:
             return False
@@ -12613,6 +12877,7 @@ class AISolver:
                         return False
                     group_passages = [] if state['type'] == 'translation_group' else list(active_passages)
                     seen_question_since_passage = True
+                    self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
                     parsed.append((state, kind, questions, group_passages))
                 if not parsed:
                     return False
@@ -12840,6 +13105,7 @@ class AISolver:
             print("    该题目组没有可解析的题目，跳过")
             self._publish_processed_groups.add(key)
             return 'skipped'
+        self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
         nodes = parser._question_nodes(group)
         if nodes and len(questions) != len(nodes):
             print("    本组有小题未能解析，不提交，请检查页面结构")
@@ -14247,6 +14513,13 @@ class UCampusBot:
     MIC_BROWSER_ARGS = ('--use-fake-ui-for-media-stream',
                         '--autoplay-policy=no-user-gesture-required')
 
+    KEEPALIVE_BROWSER_ARGS = (
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,msSleepingTabs',
+    )
+
     def _start_browser(self, temp_dir: str, extra_args=()):
         options_cls, webdriver_cls, service_cls = driver_api(self.browser)
         options = options_cls()
@@ -14258,7 +14531,14 @@ class UCampusBot:
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_argument('--window-size=1600,1000')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        if self.browser.key == 'edge':
+            try:
+                options.add_experimental_option('prefs', {'edge.sleeping_tabs.enabled': False})
+            except Exception:
+                pass
         for argument in self.MIC_BROWSER_ARGS:
+            options.add_argument(argument)
+        for argument in self.KEEPALIVE_BROWSER_ARGS:
             options.add_argument(argument)
         for argument in extra_args:
             options.add_argument(argument)
@@ -14289,6 +14569,11 @@ class UCampusBot:
             shutil.rmtree(user_data_dir, ignore_errors=True)
             raise
         driver._unipus_profile_dir = user_data_dir
+        try:
+            driver.set_page_load_timeout(45)
+            driver.set_script_timeout(60)
+        except Exception:
+            pass
         try:
             driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
                 "source": "Object.defineProperty(navigator, 'webdriver', {get: () => false});"
@@ -14642,21 +14927,53 @@ class PopupWatcher:
     def stop(self):
         self._stop_event.set()
 
+    def _is_session_dead(self, exc: Exception) -> bool:
+        if isinstance(exc, (InvalidSessionIdException, ConnectionRefusedError)):
+            return True
+        msg = str(exc).lower()
+        if any(token in msg for token in (
+            'invalid session id', 'disconnected', 'not connected to devtools',
+            'chrome not reachable', 'unable to connect', 'connection refused',
+            'session deleted', 'max retries exceeded',
+            'failed to establish a new connection', 'newconnectionerror',
+            'connection aborted', 'remote end closed connection',
+        )):
+            return True
+        if isinstance(exc, NoSuchWindowException) or any(token in msg for token in (
+            'no such window', 'target window already closed', 'web view not found',
+        )):
+            try:
+                return not list(self.driver.window_handles or [])
+            except Exception:
+                return True
+        return False
+
     def run(self):
         while not self._stop_event.is_set():
             try:
                 self._click_known_buttons()
             except WebDriverException as e:
-                if not self._stop_event.is_set():
-                    logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
-                break
+                if self._is_session_dead(e):
+                    if not self._stop_event.is_set():
+                        logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
+                    break
+                if self._stop_event.is_set():
+                    break
+                logger.warning(f"弹窗监控瞬态异常，稍后重试: {str(e)[:120]}")
+                self._stop_event.wait(3.0)
+                continue
             except Exception as e:
                 if self._stop_event.is_set():
+                    break
+                if self._is_session_dead(e):
+                    logger.warning(f"弹窗监控已停止，浏览器会话不可用: {str(e)[:120]}")
                     break
                 error_msg = str(e)
                 print(f"操作失败: {error_msg[:50]}")
                 logger.warning(f"弹窗监控操作失败: {error_msg[:120]}")
-            self._stop_event.wait(0.5)
+                self._stop_event.wait(5.0)
+                continue
+            self._stop_event.wait(1.5)
 
     def _click_known_buttons(self):
         js = """
