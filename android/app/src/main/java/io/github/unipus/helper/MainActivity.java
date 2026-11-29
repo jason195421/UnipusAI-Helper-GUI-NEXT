@@ -374,6 +374,18 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
         }
     }
     @Override public void onError(String message) { main.post(() -> toast(message)); }
+    @Override public void onDiagnostic(String message) {
+        Log.w(TAG, message);
+        if (closed || runtime == null) return;
+        worker.execute(() -> {
+            try {
+                PyObject current = runtime;
+                if (!closed && current != null) current.callAttr("browser_diagnostic", message);
+            } catch (Exception error) {
+                Log.w(TAG, "Unable to add browser diagnostic to the workbench");
+            }
+        });
+    }
     @Override public void onTabsChanged() { }
 
     // ---------------------------------------------------------------- offline speech

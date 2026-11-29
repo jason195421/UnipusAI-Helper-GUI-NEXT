@@ -367,6 +367,32 @@ class AndroidRuntimeTests(unittest.TestCase):
         self.release.assert_called()
         self.assertFalse(json.loads(runtime.command("scan"))["ok"])
 
+    def test_browser_diagnostic_is_visible_and_redacts_configured_secrets(self):
+        self.initialize(token_full="fixture-token")
+        controller = runtime._current.controller
+        existing_logs = len(controller.logs)
+        runtime.browser_diagnostic(
+            "SSL warning sso.unipus.cn fixture-account fixture-password fixture-secret fixture-token")
+        self.assertEqual(len(controller.logs), existing_logs + 1)
+        message, level = controller.logs[-1]
+        self.assertEqual(level, "warning")
+        self.assertIn("sso.unipus.cn", message)
+        self.assertIn("••••", message)
+        for secret in ("fixture-account", "fixture-password", "fixture-secret", "fixture-token"):
+            self.assertNotIn(secret, message)
+        self.assertEqual(controller._error, "")
+        self.assertFalse(controller.ready)
+
+    def test_browser_diagnostic_without_live_runtime_is_a_noop(self):
+        with patch.object(runtime, "_current", None):
+            self.assertIsNone(runtime.browser_diagnostic("fixture before initialization"))
+        self.initialize()
+        active = runtime._current
+        existing_logs = list(active.controller.logs)
+        active.stopped.set()
+        self.assertIsNone(runtime.browser_diagnostic("fixture after shutdown"))
+        self.assertEqual(active.controller.logs, existing_logs)
+
     def test_data_directory_override_requires_an_absolute_path(self):
         path = ROOT / "unipus_helper/paths.py"
         spec = importlib.util.spec_from_file_location("_android_paths_probe", path)

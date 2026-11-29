@@ -4,10 +4,15 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.widget.FrameLayout;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Debug-only local browser fixture. It never starts Python or reads config. */
 public final class BrowserKernelHarnessActivity extends Activity {
     public static final String FIXTURE_URL = "https://fixture.invalid/";
     private BrowserKernel kernel;
+    private final List<String> errors = new ArrayList<>();
+    private final List<String> diagnostics = new ArrayList<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -21,13 +26,17 @@ public final class BrowserKernelHarnessActivity extends Activity {
         setContentView(container);
         kernel = new BrowserKernel(this, container, new BrowserKernel.Listener() {
             @Override public void onPageState(String url, boolean loading) { }
-            @Override public void onError(String message) { }
+            @Override public void onError(String message) { errors.add(message); }
             @Override public void onTabsChanged() { }
+            @Override public void onDiagnostic(String message) { diagnostics.add(message); }
         });
         kernel.getCurrentView().getSettings().setBlockNetworkLoads(true);
     }
 
     public BrowserKernel getKernel() { return kernel; }
+    public String[] getBrowserErrors() { return errors.toArray(new String[0]); }
+    public String[] getBrowserDiagnostics() { return diagnostics.toArray(new String[0]); }
+    public void clearBrowserMessages() { errors.clear(); diagnostics.clear(); }
 
     public void loadFixture(String html) {
         kernel.getCurrentView().getSettings().setBlockNetworkLoads(true);

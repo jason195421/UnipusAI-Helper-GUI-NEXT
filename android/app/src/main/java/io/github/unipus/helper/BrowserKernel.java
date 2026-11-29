@@ -63,6 +63,7 @@ public final class BrowserKernel {
         void onPageState(String url, boolean loading);
         void onError(String message);
         void onTabsChanged();
+        default void onDiagnostic(String message) { }
     }
 
     private static final String BRIDGE = "__unipusNative";
@@ -325,11 +326,13 @@ public final class BrowserKernel {
                 boolean supported = scheme != null && (scheme.equalsIgnoreCase("https") || scheme.equalsIgnoreCase("http")
                         || scheme.equalsIgnoreCase("about") || scheme.equalsIgnoreCase("data") || scheme.equalsIgnoreCase("blob"));
                 if (!supported) notifyError("此链接使用了不支持的地址协议。");
+                if (supported && request.isForMainFrame()) tab.documentUrl = request.getUrl().toString();
                 return !supported;
             }
             @Override public void onPageStarted(WebView webView, String url, Bitmap favicon) {
                 if (tab.closed) return;
                 invalidateFrames(tab, "Document was navigated");
+                tab.documentUrl = url;
                 tab.loading = true;
                 notifyPage(tab);
             }
@@ -349,10 +352,7 @@ public final class BrowserKernel {
             }
             @Override public void onReceivedSslError(WebView webView, SslErrorHandler handler, SslError sslError) {
                 handler.cancel();
-                tab.loading = false;
-                if (tab.navigation != null) finishError(tab.navigation, "WebDriverException", "TLS certificate validation failed");
-                notifyPage(tab);
-                notifyError("网页证书验证失败，已取消连接。");
+                handleSslError(tab, sslError);
             }
             @Override public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
                 closeTab(tab);
@@ -484,6 +484,7 @@ public final class BrowserKernel {
         if (tab.navigation != null) finishError(tab.navigation, "WebDriverException", "Navigation was superseded");
         invalidateFrames(tab, "Document was navigated");
         tab.navigation = call;
+        tab.documentUrl = url;
         tab.loading = true;
         tab.view.loadUrl(url);
         notifyPage(tab);
@@ -719,6 +720,41 @@ public final class BrowserKernel {
         if (!tab.closed && tab.id.equals(currentWindow)) listener.onPageState(safeUrl(tab), tab.loading);
     }
     private String safeUrl(Tab tab) { return tab.view.getUrl() == null ? "about:blank" : tab.view.getUrl(); }
+
+    private void handleSslError(Tab tab, SslError error) {
+        if (tab.closed) return;
+        // Certificate failures can belong to an image or iframe. Only the active
+        // main document may fail the whole navigation, including SSO redirects.
+        boolean mainDocument = sameDocumentUrl(error.getUrl(), tab.documentUrl);
+        String message = sslFailureMessage(error, mainDocument);
+        ui.post(() -> listener.onDiagnostic(message));
+        if (!mainDocument) return;
+        tab.loading = false;
+        if (tab.navigation != null) finishError(tab.navigation, "WebDriverException", message);
+        notifyPage(tab);
+        notifyError(message);
+    }
+
+    static boolean sameDocumentUrl(String first, String second) {
+        if (first == null || second == null || first.isEmpty() || second.isEmpty()) return false;
+        return Uri.parse(first).buildUpon().fragment(null).build().equals(
+                Uri.parse(second).buildUpon().fragment(null).build());
+    }
+
+    static String sslFailureMessage(SslError error, boolean mainDocument) {
+        String host = Uri.parse(error.getUrl()).getHost();
+        if (host == null || host.isEmpty()) host = "未知域名";
+        List<String> reasons = new ArrayList<>();
+        if (error.hasError(SslError.SSL_NOTYETVALID)) reasons.add("证书尚未生效，请检查手机日期和时间");
+        if (error.hasError(SslError.SSL_EXPIRED)) reasons.add("证书已过期，请检查手机日期和时间");
+        if (error.hasError(SslError.SSL_IDMISMATCH)) reasons.add("证书域名不匹配");
+        if (error.hasError(SslError.SSL_UNTRUSTED)) reasons.add("系统不信任此证书，请检查网络代理及系统证书");
+        if (error.hasError(SslError.SSL_DATE_INVALID)) reasons.add("证书日期无效，请检查手机日期和时间");
+        if (error.hasError(SslError.SSL_INVALID) || reasons.isEmpty()) reasons.add("证书无效");
+        // SSO query strings can contain one-time tickets. Never log the full URL.
+        return (mainDocument ? "网页" : "网页资源") + "证书验证失败：" + host
+                + "（" + String.join("；", reasons) + "，SSL=" + error.getPrimaryError() + "）";
+    }
     private void requireBridge() {
         if (!bridgeSupported) throw new KernelException("UnsupportedOperationException", "Update Android System WebView to enable the browser bridge");
     }
@@ -926,6 +962,7 @@ public final class BrowserKernel {
         boolean closed;
         boolean loading = true;
         String rootFrame;
+        String documentUrl;
         Pending navigation;
         Tab(String id, WebView view) { this.id = id; this.view = view; }
     }

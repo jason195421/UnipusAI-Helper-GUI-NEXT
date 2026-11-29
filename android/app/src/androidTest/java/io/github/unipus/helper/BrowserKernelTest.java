@@ -3,13 +3,18 @@ package io.github.unipus.helper;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.net.Uri;
+import android.net.http.SslCertificate;
+import android.net.http.SslError;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.WebView;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceRequest;
 
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.webkit.WebViewFeature;
 
 import org.json.JSONArray;
@@ -22,8 +27,14 @@ import org.junit.runner.RunWith;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -276,6 +287,181 @@ public final class BrowserKernelTest {
         byte[] bytes = new byte[value.length() / 2];
         for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) Integer.parseInt(value.substring(i * 2, i * 2 + 2), 16);
         return bytes;
+    }
+
+    private static Object readPrivate(Object receiver, String name) {
+        try {
+            Field field = receiver.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(receiver);
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+
+    private static void writePrivate(Object receiver, String name, Object value) {
+        try {
+            Field field = receiver.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(receiver, value);
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+
+    private Object currentTabForTest() {
+        return ((Map<?, ?>) readPrivate(kernel, "tabs")).get(readPrivate(kernel, "currentWindow"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object pendingNavigationForTest(Object tab) {
+        try {
+            Class<?> type = Class.forName(BrowserKernel.class.getName() + "$Pending");
+            Constructor<?> constructor = type.getDeclaredConstructor(JSONObject.class, long.class);
+            constructor.setAccessible(true);
+            Object navigation = constructor.newInstance(new JSONObject("{\"op\":\"navigate\"}"), 6000L);
+            writePrivate(navigation, "owner", tab);
+            writePrivate(tab, "navigation", navigation);
+            writePrivate(tab, "loading", true);
+            ((Map<String, Object>) readPrivate(kernel, "pending")).put(
+                    (String) readPrivate(navigation, "id"), navigation);
+            return navigation;
+        } catch (ReflectiveOperationException | JSONException failure) { throw new AssertionError(failure); }
+    }
+
+    private void injectSslError(Object tab, SslError error) {
+        try {
+            Method method = BrowserKernel.class.getDeclaredMethod("handleSslError", tab.getClass(), SslError.class);
+            method.setAccessible(true);
+            method.invoke(kernel, tab, error);
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+
+    private static SslError sslError(int reason, String url) {
+        return new SslError(reason, new SslCertificate("CN=fixture.invalid", "CN=fixture CA",
+                new Date(0), new Date(Long.MAX_VALUE)), url);
+    }
+
+    private static WebResourceRequest navigationRequest(String url, boolean mainFrame) {
+        return new WebResourceRequest() {
+            @Override public Uri getUrl() { return Uri.parse(url); }
+            @Override public boolean isForMainFrame() { return mainFrame; }
+            @Override public boolean isRedirect() { return true; }
+            @Override public boolean hasGesture() { return false; }
+            @Override public String getMethod() { return "GET"; }
+            @Override public Map<String, String> getRequestHeaders() { return Collections.emptyMap(); }
+        };
+    }
+
+    @Test(timeout = 30000) public void sslDocumentComparisonIgnoresFragmentButPreservesQuery() {
+        assertTrue(BrowserKernel.sameDocumentUrl("https://fixture.invalid/answer?attempt=1#one",
+                "https://fixture.invalid/answer?attempt=1#two"));
+        assertFalse(BrowserKernel.sameDocumentUrl("https://fixture.invalid/answer?attempt=1",
+                "https://fixture.invalid/answer?attempt=2"));
+        assertFalse(BrowserKernel.sameDocumentUrl("https://fixture.invalid/answer", "https://other.invalid/answer"));
+        assertFalse(BrowserKernel.sameDocumentUrl(null, "https://fixture.invalid/answer"));
+        assertFalse(BrowserKernel.sameDocumentUrl("", ""));
+    }
+
+    @Test(timeout = 30000) public void pageCompletionAfterHistoryUrlChangeClearsLoading() {
+        scenario.onActivity(activity -> {
+            WebView view = kernel.getCurrentView();
+            Object tab = currentTabForTest();
+            view.getWebViewClient().onPageStarted(view, "https://fixture.invalid/home", null);
+            // A course SPA can replace its history URL without starting a new document.
+            view.getWebViewClient().onPageFinished(view, "https://fixture.invalid/course");
+            assertEquals(Boolean.FALSE, readPrivate(tab, "loading"));
+        });
+    }
+
+    @Test(timeout = 30000) public void sslDiagnosticsIncludeAllReasonsWithoutSsoSecrets() {
+        SslError error = sslError(SslError.SSL_UNTRUSTED,
+                "https://fixture-user:fixture-password@sso.unipus.cn/sso/login"
+                        + "?ticket=fixture-ticket&service=fixture-service&token=fixture-token#fixture-fragment");
+        error.addError(SslError.SSL_EXPIRED);
+        error.addError(SslError.SSL_IDMISMATCH);
+        String message = BrowserKernel.sslFailureMessage(error, true);
+        assertTrue(message, message.contains("sso.unipus.cn"));
+        assertTrue(message, message.contains("系统不信任此证书"));
+        assertTrue(message, message.contains("证书已过期"));
+        assertTrue(message, message.contains("证书域名不匹配"));
+        assertTrue(message, message.contains("SSL=" + error.getPrimaryError()));
+        for (String secret : new String[]{"fixture-user", "fixture-password", "fixture-ticket",
+                "fixture-service", "fixture-token", "fixture-fragment", "/sso/login", "service="}) {
+            assertFalse(message, message.contains(secret));
+        }
+    }
+
+    @Test(timeout = 30000) public void subresourceSslFailureDoesNotAbortMainNavigation() {
+        scenario.onActivity(activity -> {
+            activity.clearBrowserMessages();
+            Object tab = currentTabForTest();
+            Object navigation = pendingNavigationForTest(tab);
+            String documentUrl = (String) readPrivate(tab, "documentUrl");
+            String resource = "https://sso.unipus.cn/frame?ticket=fixture-ticket";
+            WebView view = kernel.getCurrentView();
+            assertFalse(view.getWebViewClient().shouldOverrideUrlLoading(view, navigationRequest(resource, false)));
+            assertEquals(documentUrl, readPrivate(tab, "documentUrl"));
+            injectSslError(tab, sslError(SslError.SSL_UNTRUSTED, resource));
+            assertEquals(Boolean.TRUE, readPrivate(tab, "loading"));
+            assertSame(navigation, readPrivate(tab, "navigation"));
+            assertEquals(Boolean.FALSE, readPrivate(navigation, "finished"));
+            assertNull(readPrivate(navigation, "result"));
+        });
+        scenario.onActivity(activity -> {
+            assertEquals(0, activity.getBrowserErrors().length);
+            assertEquals(1, activity.getBrowserDiagnostics().length);
+            assertTrue(activity.getBrowserDiagnostics()[0].startsWith("网页资源证书验证失败：sso.unipus.cn"));
+            assertFalse(activity.getBrowserDiagnostics()[0].contains("fixture-ticket"));
+        });
+    }
+
+    @Test(timeout = 30000) public void mainRedirectSslFailureUsesTargetUrlBeforeWebViewCommits() {
+        scenario.onActivity(activity -> {
+            activity.clearBrowserMessages();
+            Object tab = currentTabForTest();
+            Object navigation = pendingNavigationForTest(tab);
+            String target = "https://sso.unipus.cn/sso/login?ticket=fixture-ticket&service=fixture-service";
+            WebView view = kernel.getCurrentView();
+            String previousUrl = view.getUrl();
+            assertFalse(BrowserKernel.sameDocumentUrl(target, previousUrl));
+            assertFalse(view.getWebViewClient().shouldOverrideUrlLoading(view, navigationRequest(target, true)));
+            assertEquals(target, readPrivate(tab, "documentUrl"));
+            injectSslError(tab, sslError(SslError.SSL_UNTRUSTED, target));
+            assertEquals(previousUrl, view.getUrl());
+            assertEquals(Boolean.FALSE, readPrivate(tab, "loading"));
+            assertNull(readPrivate(tab, "navigation"));
+            assertEquals(Boolean.TRUE, readPrivate(navigation, "finished"));
+            String response = (String) readPrivate(navigation, "result");
+            assertTrue(response, response.contains("WebDriverException"));
+            assertTrue(response, response.contains("sso.unipus.cn"));
+            assertFalse(response, response.contains("fixture-ticket"));
+            assertFalse(response, response.contains("fixture-service"));
+        });
+        scenario.onActivity(activity -> {
+            assertEquals(1, activity.getBrowserErrors().length);
+            assertEquals(1, activity.getBrowserDiagnostics().length);
+            assertTrue(activity.getBrowserErrors()[0].startsWith("网页证书验证失败：sso.unipus.cn"));
+        });
+    }
+
+    @Test(timeout = 60000) public void publicSsoTlsProbeWithoutCredentials() throws Exception {
+        org.junit.Assume.assumeTrue("Public network probe is opt-in",
+                Boolean.parseBoolean(InstrumentationRegistry.getArguments().getString("publicNetworkProbe", "false")));
+        scenario.onActivity(activity -> {
+            activity.clearBrowserMessages();
+            kernel.getCurrentView().getSettings().setBlockNetworkLoads(false);
+        });
+        JSONObject response = request("navigate", "url", "https://sso.unipus.cn/", "timeoutMs", 45000);
+        AtomicReference<String[]> diagnostics = new AtomicReference<>();
+        scenario.onActivity(activity -> {
+            diagnostics.set(activity.getBrowserDiagnostics());
+            for (String message : activity.getBrowserErrors()) {
+                assertFalse("Public SSO main-document TLS failed: " + message,
+                        message.startsWith("网页证书验证失败"));
+            }
+        });
+        assertTrue("Public SSO navigation failed; diagnostics=" + Arrays.toString(diagnostics.get()),
+                response.optBoolean("ok"));
+        String host = Uri.parse((String) value("url")).getHost();
+        assertEquals("sso.unipus.cn", host);
+        Log.i("UnipusTlsProbe", "host=" + host + " diagnostics=" + Arrays.toString(diagnostics.get()));
     }
 
     @Test(timeout = 30000) public void decryptsNistAesEcbVectorsThroughNativeOnlyRpc() throws Exception {

@@ -176,6 +176,14 @@ def _start_popup_watcher(runtime):
         watcher.start()
 
 
+def browser_diagnostic(message):
+    """Show native browser diagnostics in the app log without exposing secrets."""
+    with _STATE_LOCK:
+        runtime = _current
+    if runtime is not None and not runtime.stopped.is_set():
+        runtime.controller._add_log(_redact(message, runtime.config), "warning")
+
+
 def _authenticated(runtime):
     """A button press alone must never manufacture a logged-in state."""
     driver = runtime.bot.driver

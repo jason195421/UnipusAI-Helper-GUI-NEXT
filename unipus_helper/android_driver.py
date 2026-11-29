@@ -489,10 +489,12 @@ class AndroidWebDriver:
             raise _ERRORS.get(name.rsplit(".", 1)[-1], WebDriverException)(message)
         return response.get("value")
 
-    def _serialize(self, value):
+    def _serialize(self, value, *, window=None):
         if isinstance(value, AndroidWebElement):
             if value.parent is not self:
                 raise InvalidArgumentException("An element belongs to a different Android browser session")
+            if window is not None and value._window not in (None, window):
+                raise StaleElementReferenceException("The element belongs to a different browser window")
             return {"__unipus_element__": value.id, "frame": value._frame}
         if value is None or isinstance(value, (str, bool, int)):
             return value
@@ -501,11 +503,11 @@ class AndroidWebDriver:
                 raise InvalidArgumentException("Script numbers must be finite")
             return value
         if isinstance(value, (list, tuple)):
-            return [self._serialize(item) for item in value]
+            return [self._serialize(item, window=window) for item in value]
         if isinstance(value, dict):
             if not all(isinstance(key, str) for key in value):
                 raise InvalidArgumentException("Script object keys must be strings")
-            return {key: self._serialize(item) for key, item in value.items()}
+            return {key: self._serialize(item, window=window) for key, item in value.items()}
         raise InvalidArgumentException("Unsupported script argument type: " + type(value).__name__)
 
     def _decode(self, value, *, window, frame):
@@ -522,9 +524,12 @@ class AndroidWebDriver:
     def _evaluate(self, script, args=(), *, frame=_DEFAULT, window=None):
         if not isinstance(script, str):
             raise InvalidArgumentException("The JavaScript body must be text")
-        window = window or self.current_window_handle
+        current_window = self.current_window_handle
+        if window is not None and window != current_window:
+            raise StaleElementReferenceException("The element belongs to a different browser window")
+        window = current_window
         frame = self._frame if frame is _DEFAULT else frame
-        result = self._command("evaluate", script=script, args=self._serialize(args),
+        result = self._command("evaluate", script=script, args=self._serialize(args, window=window),
                                window=window, frame=frame,
                                timeoutMs=max(1, int(self._script_timeout * 1000)))
         return self._decode(result, window=window, frame=frame)
@@ -577,12 +582,16 @@ return new Promise((resolve,reject) => {
 
     @property
     def current_window_handle(self):
-        if self._window is None:
+        # Popups and the Android window picker can change focus outside Selenium.
+        # Reconcile with the native browser before using its frame/element state.
+        with self._lock:
             handle = self._command("current_window")
             if not isinstance(handle, str) or not handle:
                 raise NoSuchWindowException("The Android browser has no current window")
-            self._window = handle
-        return self._window
+            if handle != self._window:
+                self._window = handle
+                self.switch_to.default_content()
+            return handle
 
     @property
     def window_handles(self):

@@ -202,6 +202,48 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.driver.window_handles, ["window-2"])
         self.assertEqual(self.driver.current_window_handle, "window-2")
 
+    def test_native_popup_switch_is_followed_and_clears_old_frame_context(self):
+        self.driver._frame = "old-child-frame"
+        self.driver._frames = [None, "old-parent-frame"]
+        self.bridge.handles.append("native-popup")
+        self.bridge.current = "native-popup"
+        self.bridge.url = "https://example.invalid/answer"
+        self.bridge.evaluate = lambda request: "popup-value"
+
+        self.assertEqual(self.driver.current_window_handle, "native-popup")
+        self.assertIsNone(self.driver._frame)
+        self.assertEqual(self.driver._frames, [])
+        self.assertEqual(self.driver.current_url, "https://example.invalid/answer")
+        self.assertEqual(self.bridge.calls[-1]["window"], "native-popup")
+        self.assertEqual(self.driver.execute_script("return 'popup-value';"), "popup-value")
+        self.assertEqual(self.evaluations()[-1]["window"], "native-popup")
+        self.assertIsNone(self.evaluations()[-1]["frame"])
+
+        self.driver._frame = "popup-child-frame"
+        self.driver._frames = [None]
+        self.bridge.current = "window-one"
+        self.driver.execute_script("return 'portal-value';")
+        self.assertEqual(self.evaluations()[-1]["window"], "window-one")
+        self.assertIsNone(self.evaluations()[-1]["frame"])
+        self.assertEqual(self.driver._frames, [])
+
+    def test_prior_window_elements_are_rejected_after_native_ui_switch(self):
+        old_element = AndroidWebElement(self.driver, "old-node", "old-root", "window-one")
+        self.bridge.handles.append("native-popup")
+        self.bridge.current = "native-popup"
+
+        with self.assertRaises(StaleElementReferenceException):
+            old_element.click()
+        with self.assertRaises(StaleElementReferenceException):
+            self.driver.execute_script("return arguments[0];", {"nested": [old_element]})
+        self.assertEqual(self.evaluations(), [])
+
+        self.bridge.current = "window-one"
+        self.bridge.evaluate = lambda request: True
+        old_element.click()
+        self.assertEqual(self.evaluations()[-1]["window"], "window-one")
+        self.assertEqual(self.evaluations()[-1]["frame"], "old-root")
+
     def test_navigation_waits_for_loading_and_document_completion(self):
         self.bridge.loading = [True, False]
         self.bridge.evaluate = lambda request: "complete"
