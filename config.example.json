@@ -20,5 +20,6 @@
   "answer_api_enabled": true,
   "theme_mode": "system",
   "animations_enabled": true,
+  "update_check": true,
   "browser": "edge"
 }

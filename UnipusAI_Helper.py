@@ -1,4 +1,4 @@
-import hashlib, json, logging, os, sys, random, re, tempfile, threading, time, base64
+import hashlib, html, ipaddress, json, logging, os, sys, random, re, tempfile, threading, time, base64
 try:
     import winsound
 except ImportError:
@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import urllib.request
 import queue
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -222,20 +223,24 @@ def ensure_writable_temp_dir() -> str:
     return ''
 
 
-from unipus_helper.accuracy_control import (AccuracyController, effective_score_threshold,
-                                            parse_target_accuracy)
+from unipus_helper.accuracy_control import (AccuracyController, _normalize_tf as _normalize_tf_answer,
+                                            effective_score_threshold, parse_target_accuracy)
 from unipus_helper.browser import DEFAULT_BROWSER, get_spec, normalize_browser
 from unipus_helper.course_catalog import describe_directory_page_state, select_course_unit
 from unipus_helper.record_skip import (normalize_skip_record_mode,
                                        should_skip_publish_group_fast,
                                        should_skip_record_question)
+from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
+                                        leaf_excluded_text, leaf_pending_text, row_status_text,
+                                        summarize_automatable_completion, summarize_leaf_completion,
+                                        task_key)
 from unipus_helper.text_matching import keyword_positions
 
 gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.19"
+APP_VERSION = "3.9.22"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -398,6 +403,7 @@ class Config:
     answer_api_secret: str = ""
     answer_api_host: str = ""
     answer_api_timeout: float = 30.0
+    update_check: bool = True
 
     @property
     def ai_configured(self) -> bool:
@@ -454,6 +460,7 @@ class Config:
             answer_api_secret=(data.get("answer_api_secret") or "").strip(),
             answer_api_host=(data.get("answer_api_host") or "").strip(),
             answer_api_timeout=answer_api_timeout,
+            update_check=_as_bool(data.get("update_check"), True),
         )
 
 
@@ -549,6 +556,8 @@ class Question:
     record_items: List[Dict] = field(default_factory=list)
     link_items: List[Dict] = field(default_factory=list)
     is_evaluation: bool = False
+    question_id: str = ""
+    group_key: str = ""
 
     @property
     def answer_count(self) -> int:
@@ -771,7 +780,7 @@ class VocabularyStore:
             return self.pairs[key]
 
         for candidate, en in self.pairs.items():
-            if not candidate:
+            if not candidate or len(candidate) < 2:
                 continue
             if len(key) >= 2 and (key in candidate or candidate in key):
                 return en
@@ -846,9 +855,18 @@ class Selectors:
 class WebDriverHelper:
 
     @staticmethod
-    def safe_find_element(driver, selectors: List[str], parent=None) -> Optional[Any]:
+    def safe_find_element(driver, selectors: List[str], parent=None, timeout: float = 0) -> Optional[Any]:
         search_context = parent if parent else driver
-        wait = WebDriverWait(search_context, 5)
+        if timeout <= 0:
+            for selector in selectors:
+                try:
+                    for element in search_context.find_elements(By.CSS_SELECTOR, selector):
+                        if element.is_displayed():
+                            return element
+                except Exception:
+                    continue
+            return None
+        wait = WebDriverWait(search_context, timeout)
         for selector in selectors:
             try:
                 element = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
@@ -1038,6 +1056,124 @@ class WebDriverHelper:
         return False
 
 
+# ---------------------------------------------------------------------------
+# AI 接口错误判定与参数自适应降级（新版 OpenAI 模型常见 400）
+# ---------------------------------------------------------------------------
+
+MAX_AI_ERROR_SUMMARY = 160
+
+_PARAM_FIELD_HINTS = (
+    'max_completion_tokens', 'unsupported parameter', 'not supported',
+    'unrecognized', 'unknown parameter', 'extra_forbidden',
+)
+_TEMPERATURE_HINTS = (
+    'unsupported', 'not supported', 'only the default', 'does not support',
+    'not allowed', 'cannot be', 'must be 1', 'invalid_value',
+)
+_BUDGET_LIMIT_HINTS = (
+    'max_tokens', 'max_completion_tokens', 'max output', 'too large',
+    'maximum context', 'must be <=', 'at most',
+)
+_REGION_BLOCKED_HINTS = (
+    'unsupported_country_region_territory',
+    'country, region, or territory not supported',
+)
+
+
+def _ai_error_message(payload) -> str:
+    """从错误 JSON 取 `error.message` / `message` / `detail` 文本。"""
+    if not isinstance(payload, dict):
+        return ''
+    for key in ('message', 'detail'):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return _ai_error_message(payload.get('error'))
+
+
+def _ai_error_body(exc) -> str:
+    """尽力取出异常携带的响应体文本（OpenAI SDK / urllib HTTPError 通用）。"""
+    body = getattr(exc, 'body', None)
+    if isinstance(body, dict):
+        try:
+            return json.dumps(body, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(body)
+    if isinstance(body, bytes):
+        return body.decode('utf-8', 'replace')
+    if isinstance(body, str) and body.strip():
+        return body
+    response = getattr(exc, 'response', None)
+    text = getattr(response, 'text', None)
+    if isinstance(text, str) and text.strip():
+        return text
+    reader = getattr(exc, 'read', None)
+    if callable(reader):
+        try:
+            raw = reader()
+        except Exception:  # noqa: BLE001
+            return ''
+        return raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw or '')
+    return ''
+
+
+def _ai_error_text(exc) -> str:
+    """异常全文（原始消息 + 响应体），用于字段 / 预算 / 地区特征判定。"""
+    return '\n'.join(part for part in (str(exc or ''), _ai_error_body(exc)) if part)
+
+
+def _ai_error_summary(exc, limit: int = MAX_AI_ERROR_SUMMARY) -> str:
+    """压缩空白后的单行错误摘要（优先 `error.message`，退回纯文本）。"""
+    body = _ai_error_body(exc)
+    summary = ''
+    if body:
+        try:
+            summary = _ai_error_message(json.loads(body))
+        except (TypeError, ValueError):
+            summary = body
+    if not summary:
+        summary = str(exc or '')
+    return ' '.join(summary.split())[:limit]
+
+
+def _rejects_max_tokens_field(text: str) -> bool:
+    """模型不支持 `max_tokens` 字段名（需改用 `max_completion_tokens`）。"""
+    lowered = (text or '').lower()
+    return 'max_tokens' in lowered and any(hint in lowered for hint in _PARAM_FIELD_HINTS)
+
+
+def _rejects_temperature_field(text: str) -> bool:
+    """模型不支持自定义 `temperature`（只接受默认值）。"""
+    lowered = (text or '').lower()
+    return 'temperature' in lowered and any(hint in lowered for hint in _TEMPERATURE_HINTS)
+
+
+def _rejects_budget_value(text: str) -> bool:
+    """预算数值超限（字段名本身被支持），可减半后重试。"""
+    lowered = (text or '').lower()
+    if _rejects_max_tokens_field(lowered):
+        return False
+    return any(hint in lowered for hint in _BUDGET_LIMIT_HINTS)
+
+
+def _is_region_blocked_text(text: str) -> bool:
+    lowered = (text or '').lower()
+    return any(hint in lowered for hint in _REGION_BLOCKED_HINTS)
+
+
+def _chat_request_kwargs(model, messages, temperature, max_tokens,
+                         use_max_completion_tokens: bool, omit_temperature: bool) -> Dict[str, Any]:
+    """按已记忆的降级策略构造 `chat.completions.create` 参数。"""
+    kwargs: Dict[str, Any] = {'model': model, 'messages': messages}
+    if use_max_completion_tokens:
+        kwargs['max_completion_tokens'] = max_tokens
+    else:
+        kwargs['max_tokens'] = max_tokens
+    if not omit_temperature:
+        kwargs['temperature'] = temperature
+    return kwargs
+
+
 class OpenAICompatibleClient:
 
     SYSTEM_PROMPT = """你是一个专业的英语教学助手，擅长分析英语题目。
@@ -1062,6 +1198,10 @@ class OpenAICompatibleClient:
         self.material_messages: List[Dict] = []
         self.current_chapter_id: Optional[str] = None
         self.accumulated_passages: set = set()
+        # 新版 OpenAI 模型的参数兼容记忆（同一客户端复用；地址/模型变化时重新探测）
+        self._use_max_completion_tokens = False
+        self._omit_temperature = False
+        self._param_signature: Optional[tuple] = None
 
     @property
     def client(self):
@@ -1128,13 +1268,45 @@ class OpenAICompatibleClient:
     @staticmethod
     def _is_image_unsupported_error(exc: Exception) -> bool:
         text = str(exc).lower()
-        if not any(word in text for word in
-                   ('image', 'vision', 'multimodal', 'image_url', 'unsupported content')):
+        if not any(word in text for word in (
+            'image', 'vision', 'multimodal', 'image_url', 'unsupported content',
+            'expected a string', 'must be a string', 'cannot unmarshal array',
+        )):
             return False
         status = getattr(exc, 'status_code', None)
         if status is None:
             status = getattr(getattr(exc, 'response', None), 'status_code', None)
         return status is None or status in (400, 404, 413, 415, 422)
+
+    def _sync_param_policy(self) -> None:
+        """接口地址或模型变更后清空参数降级记忆，重新探测字段支持情况。"""
+        signature = (str(getattr(self.config, 'base_url', '') or ''),
+                     str(getattr(self.config, 'model', '') or ''))
+        if getattr(self, '_param_signature', signature) != signature:
+            self._use_max_completion_tokens = False
+            self._omit_temperature = False
+        self._param_signature = signature
+
+    def _chat_kwargs(self, messages: List[Dict], max_tokens: int) -> Dict[str, Any]:
+        """按已记忆的降级策略构造本次请求参数。"""
+        return _chat_request_kwargs(
+            self.config.model, messages, getattr(self.config, 'temperature', None), max_tokens,
+            getattr(self, '_use_max_completion_tokens', False),
+            getattr(self, '_omit_temperature', False))
+
+    def _apply_param_downgrade(self, text: str, downgraded: Dict[str, bool]) -> bool:
+        """字段级参数不支持时记忆策略并返回 True（同一请求中每类最多降级一次）。"""
+        if not downgraded.get('max_tokens') and _rejects_max_tokens_field(text):
+            downgraded['max_tokens'] = True
+            self._use_max_completion_tokens = True
+            print("    接口不支持 max_tokens，改用 max_completion_tokens 重试")
+            return True
+        if not downgraded.get('temperature') and _rejects_temperature_field(text):
+            downgraded['temperature'] = True
+            self._omit_temperature = True
+            print("    接口不支持自定义 temperature，省略该参数重试")
+            return True
+        return False
 
     def ask(self, prompt: str, retry_count: int = 3, stop_requested: Optional[threading.Event] = None,
             screenshot: Optional[bytes] = None, remember: bool = True,
@@ -1146,7 +1318,9 @@ class OpenAICompatibleClient:
             print("   需要题目图片上下文但截图不可用，停止作答")
             return None
         print(f"当前ai对话历史共{len(self.conversation_history)}条")
+        self._sync_param_policy()
         max_tokens = max(self.config.max_tokens, 32768)
+        downgraded = {'max_tokens': False, 'temperature': False}
         for attempt in range(retry_count):
             if stop_requested is not None and stop_requested.is_set():
                 return None
@@ -1191,21 +1365,28 @@ class OpenAICompatibleClient:
 
                 request_tokens = max_tokens
                 while True:
+                    if stop_requested is not None and stop_requested.is_set():
+                        return None
                     try:
                         response = self.client.chat.completions.create(
-                            model=self.config.model,
-                            messages=messages,
-                            temperature=self.config.temperature,
-                            max_tokens=request_tokens
-                        )
+                            **self._chat_kwargs(messages, request_tokens))
                         break
                     except Exception as exc:
-                        message = str(exc).lower()
-                        rejects_budget = ('max_tokens' in message or 'max output' in message
-                                          or 'too large' in message or 'maximum context' in message)
-                        if rejects_budget and request_tokens > 4096:
-                            print(f"    模型不接受 max_tokens={request_tokens}，减半到 {request_tokens // 2} 重试")
-                            request_tokens //= 2
+                        if screenshot and self._is_image_unsupported_error(exc):
+                            if require_image:
+                                print("   接口无法识别题目图片，停止作答")
+                                return None
+                            screenshot = None
+                            messages = [*messages[:-1], {"role": "user", "content": ask_prompt}]
+                            print("   接口拒绝图片，改用纯文本重试")
+                            continue
+                        error_text = _ai_error_text(exc)
+                        if self._apply_param_downgrade(error_text, downgraded):
+                            continue
+                        if _rejects_budget_value(error_text) and request_tokens > 4096:
+                            next_tokens = request_tokens // 2
+                            print(f"    模型不接受 max_tokens={request_tokens}，减半到 {next_tokens} 重试")
+                            request_tokens = next_tokens
                             continue
                         raise
                 max_tokens = request_tokens
@@ -1248,12 +1429,6 @@ class OpenAICompatibleClient:
                 return answer
 
             except Exception as e:
-                if screenshot is not None and self._is_image_unsupported_error(e):
-                    if require_image:
-                        print("   接口无法识别题目图片，停止作答")
-                        return None
-                    screenshot = None
-                    print("   接口拒绝图片，改用纯文本重试")
                 if DEBUG_MODE:
                     import traceback
                     print("\n" + "=" * 60)
@@ -1285,9 +1460,10 @@ class OpenAICompatibleClient:
                             return None
                     else:
                         time.sleep(delay)
-                error_msg = str(e)
-                print(f"AI调用失败: {error_msg[:50]}")
-                logger.error(f"详细错误: {error_msg}", exc_info=True)
+                if _is_region_blocked_text(_ai_error_text(e)):
+                    print("   当前网络/代理地区不受支持（HTTP 403），请更换网络或代理节点后重试")
+                print(f"AI调用失败: {_ai_error_summary(e, limit=200)}")
+                logger.error(f"详细错误: {str(e)}", exc_info=True)
 
         return None
 
@@ -1324,8 +1500,9 @@ class QuestionParserStrategy(ABC):
 
 class QuestionParser:
 
-    def __init__(self, driver):
+    def __init__(self, driver, stop_requested: Optional[threading.Event] = None):
         self.driver = driver
+        self.stop_requested = stop_requested
         self.incomplete = False
         self.non_answer_containers = 0
         self.strategies: List[QuestionParserStrategy] = [
@@ -1474,6 +1651,8 @@ class QuestionParser:
         print(f"     找到 {len(containers)} 个题目容器")
 
         for idx, container in enumerate(containers, 1):
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return [], directions
             try:
                 if not self._is_really_visible(container):
                     print(f"      容器 {idx} 不可见，跳过")
@@ -1617,7 +1796,8 @@ class QuestionParser:
 
         choice_containers = self.driver.find_elements(
             By.CSS_SELECTOR,
-            '.question-common-abs-reply > .question-common-abs-choice'
+            '.question-common-abs-reply > .question-common-abs-choice, '
+            '.question-common-abs-reply > .question-common-abs-banked-cloze'
         )
 
         if len(choice_containers) >= 2:
@@ -1631,9 +1811,11 @@ class QuestionParser:
                 except:
                     pass
 
-            if reply_containers:
+            if len(reply_containers) >= 2:
                 print(f"     找到 {len(reply_containers)} 道独立选择题")
                 return reply_containers
+            print(f"     找到 {len(choice_containers)} 道独立选择题")
+            return choice_containers
 
         banked_containers = WebDriverHelper.safe_find_elements(
             self.driver,
@@ -1670,8 +1852,20 @@ class QuestionParser:
         )
         if video_containers:
             for container in video_containers:
-                has_questions = container.find_elements(By.CSS_SELECTOR,
-                                                        '.question-common-abs-choice, .question-inputbox, .option, .fe-scoop')
+                scope = container
+                try:
+                    scope = container.find_element(
+                        By.XPATH,
+                        'ancestor-or-self::*[contains(@class, "layout-container") or contains(@class, "layoutBody-container")][1]',
+                    )
+                except Exception:
+                    scope = container
+                has_questions = scope.find_elements(
+                    By.CSS_SELECTOR,
+                    '.question-common-abs-choice, .question-common-abs-banked-cloze, '
+                    '.question-inputbox, .option, .fe-scoop, textarea, input[type="text"], '
+                    '.scoop-select-wrapper',
+                )
                 if not has_questions:
                     print(f"     找到纯视频容器")
                     return [container]
@@ -1777,6 +1971,8 @@ class QuestionParser:
 
     def _parse_single(self, container, number: int, directions: str = "") -> Optional[Question]:
         for strategy in self.strategies:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return None
             try:
                 if strategy.can_parse(container, self.driver):
                     print(f"      使用策略: {strategy.__class__.__name__}")
@@ -1828,6 +2024,7 @@ class DiscussionBoardStrategy(QuestionParserStrategy):
 
         banked_features = [
             '.question-material-banked-cloze-reply',
+            '.question-common-abs-banked-cloze',
             '.banked-options',
             '.fe-scoop[data-scoop-index]',
         ]
@@ -1940,6 +2137,80 @@ class SortingStrategy(QuestionParserStrategy):
         )
 
 
+_SELECTED_NEGATED_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:unselected|deselected|unselect|not[\s_-]?selected|non[\s_-]?selected|'
+    r'inactive|unchecked|selectable|noselect)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_STRICT_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:selected|is[\s_-]?selected|checked|is[\s_-]?checked)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_ACTIVE_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:active|is[\s_-]?active)(?:$|[\s_-])',
+    re.I,
+)
+_SELECTED_SELE_TOKEN_RE = re.compile(r'(?:^|[\s_-])sele(?:$|[\s_-])', re.I)
+_SELECTED_SELECT_TOKEN_RE = re.compile(r'(?:^|[\s_-])select(?:$|[\s_-])', re.I)
+_SELECT_WIDGET_CLASS_RE = re.compile(
+    r'(?:^|[\s_-])(?:ant|el|mui|rc|scoop|dropdown|wrapper|selector|menu|trigger|box|input|control|container|list)(?:$|[\s_-])',
+    re.I,
+)
+
+
+def _is_selected_css_classes(classes: str, *, include_active: bool = False,
+                             include_sele_token: bool = False,
+                             include_select_token: bool = False) -> bool:
+    """按 CSS 类名边界判断选项是否选中，避免把 unselected / selectable / not_selected 误判为已选。"""
+    raw = str(classes or '').strip()
+    if not raw:
+        return False
+    for token in raw.split():
+        # 将 camelCase / CSS Module 哈希后缀拆分（如 strongItem_seleActive__abc -> strong item_sele active abc）
+        parts = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', token).replace('__', ' ').lower()
+        if _SELECTED_NEGATED_CLASS_RE.search(parts):
+            continue
+        if _SELECTED_STRICT_CLASS_RE.search(parts):
+            return True
+        if include_active and _SELECTED_ACTIVE_CLASS_RE.search(parts):
+            return True
+        if include_sele_token and _SELECTED_SELE_TOKEN_RE.search(parts):
+            return True
+        if (include_select_token or include_sele_token) \
+                and _SELECTED_SELECT_TOKEN_RE.search(parts) \
+                and not _SELECT_WIDGET_CLASS_RE.search(parts):
+            semantic = token.split('__', 1)[0]
+            semantic_parts = [
+                p for p in re.split(r'[-_\s]+', re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', semantic).lower()) if p
+            ]
+            if semantic_parts and semantic_parts[-1] == 'select':
+                return True
+    return False
+
+
+def _is_element_visible(driver, elem) -> bool:
+    """跨 Python WebElement 与浏览器布局判断元素是否可见，避免直接调 JS 专属 getClientRects。"""
+    try:
+        if not elem.is_displayed():
+            return False
+    except Exception:
+        return False
+    if driver is None:
+        return True
+    try:
+        has_box = driver.execute_script(
+            "const el = arguments[0];"
+            "if (!el || !el.getClientRects) return true;"
+            "if (!el.getClientRects().length) return false;"
+            "const r = el.getBoundingClientRect();"
+            "return (r.width > 0 || r.height > 0);",
+            elem,
+        )
+        return True if has_box is None else bool(has_box)
+    except Exception:
+        return True
+
+
 class VocabularyTestStrategy(QuestionParserStrategy):
 
     def can_parse(self, container, driver) -> bool:
@@ -1997,9 +2268,9 @@ class VocabularyTestStrategy(QuestionParserStrategy):
                 text = content_elem.text.strip()
             else:
                 full_text = opt_elem.text.strip()
-                text = re.sub(rf"^{re.escape(letter)}[.)、\\s]*", "", full_text)
+                text = re.sub(rf"^{re.escape(letter)}[.)、\s]*", "", full_text)
 
-            is_selected = 'selected' in (opt_elem.get_attribute('class') or '').lower()
+            is_selected = _is_selected_css_classes(opt_elem.get_attribute('class') or '')
 
             if letter or text:
                 options.append(Option(letter=letter, text=text, element=opt_elem, is_selected=is_selected))
@@ -2104,6 +2375,8 @@ class BankedClozeStrategy(QuestionParserStrategy):
 
 
 class StandardChoiceStrategy(QuestionParserStrategy):
+    CHOICE_BLOCK_SELECTOR = '.question-common-abs-choice, .question-common-abs-banked-cloze'
+
     def _is_listening_choice_page(self, driver, directions: str = "") -> bool:
         direction_text = (directions or "").lower()
         if not direction_text:
@@ -2131,10 +2404,12 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         return has_video_hint and has_choice_hint
 
     def can_parse(self, container, driver) -> bool:
-        if container.tag_name == 'div' and 'question-common-abs-choice' in (container.get_attribute('class') or ''):
+        cls = container.get_attribute('class') or ''
+        if container.tag_name == 'div' and (
+                'question-common-abs-choice' in cls or 'question-common-abs-banked-cloze' in cls):
             options = container.find_elements(By.CSS_SELECTOR, '.option-wrap .option, .option.isNotReview')
         else:
-            choices = container.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')
+            choices = container.find_elements(By.CSS_SELECTOR, self.CHOICE_BLOCK_SELECTOR)
             if choices:
                 if len(choices) > 1:
                     return False
@@ -2145,17 +2420,21 @@ class StandardChoiceStrategy(QuestionParserStrategy):
         return len(options) >= 2
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
-        if 'question-common-abs-choice' in (container.get_attribute('class') or ''):
+        cls = container.get_attribute('class') or ''
+        if 'question-common-abs-choice' in cls or 'question-common-abs-banked-cloze' in cls:
             choice_container = container
         else:
-            choices = container.find_elements(By.CSS_SELECTOR, '.question-common-abs-choice')
+            choices = container.find_elements(By.CSS_SELECTOR, self.CHOICE_BLOCK_SELECTOR)
             choice_container = choices[0] if choices else container
 
-        title_elem = choice_container.find_element(By.CSS_SELECTOR, '.ques-title')
+        try:
+            title_elem = choice_container.find_element(By.CSS_SELECTOR, '.ques-title')
+        except NoSuchElementException:
+            title_elem = WebDriverHelper.safe_find_element(driver, Selectors.QUESTION_TITLE, choice_container)
         text = title_elem.text.strip() if title_elem else ""
 
         vocab_strategy = VocabularyTestStrategy()
-        options = vocab_strategy._extract_options(container, driver)
+        options = vocab_strategy._extract_options(choice_container, driver)
 
         is_listening_choice = self._is_listening_choice_page(driver, directions)
         is_video_choice = self._is_video_choice_page(driver, directions)
@@ -2231,13 +2510,25 @@ class MyVoiceTextStrategy(QuestionParserStrategy):
 
     def _collect_page_text(self, container, driver) -> str:
         parts = []
-        for source in [container, driver]:
+        try:
+            c_text = (container.text or '').strip()
+            if c_text:
+                parts.append(c_text)
+        except Exception:
+            pass
+        body_text = ''
+        if driver is not None:
             try:
-                text = source.text.strip()
-                if text:
-                    parts.append(text)
-            except:
-                pass
+                body_text = (driver.find_element(By.TAG_NAME, 'body').text or '').strip()
+            except Exception:
+                try:
+                    body_text = (driver.execute_script(
+                        "return (document.body && document.body.innerText) || '';"
+                    ) or '').strip()
+                except Exception:
+                    body_text = ''
+        if body_text and body_text not in parts:
+            parts.append(body_text)
         return "\n".join(parts)
 
     def _extract_material_text(self, container, driver) -> str:
@@ -2542,11 +2833,190 @@ RECORD_MIC_BOOTSTRAP_JS = r"""
 })();
 """
 
+BACKGROUND_GUARD_JS = r"""
+(function () {
+  if (typeof window === 'undefined' || window.__ucBgGuard) { return; }
+  const guard = { installed: true, rafFallbackActive: false };
+  window.__ucBgGuard = guard;
+
+  const docProto = (typeof Document !== 'undefined' && Document.prototype) || null;
+  const docTarget = docProto || (typeof document !== 'undefined' ? document : null);
+  const defineGetter = function (target, prop, value) {
+    if (!target) { return; }
+    try {
+      Object.defineProperty(target, prop, { configurable: true, get: function () { return value; } });
+    } catch (_) {}
+  };
+  defineGetter(docTarget, 'hidden', false);
+  defineGetter(docTarget, 'webkitHidden', false);
+  defineGetter(docTarget, 'visibilityState', 'visible');
+  defineGetter(docTarget, 'webkitVisibilityState', 'visible');
+  if (docTarget) {
+    try {
+      Object.defineProperty(docTarget, 'hasFocus', {
+        configurable: true,
+        writable: true,
+        value: function hasFocus() { return true; }
+      });
+    } catch (_) {}
+  }
+
+  const stopVisibility = function (e) {
+    if (e && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  const stopWindowBlur = function (e) {
+    if (e && e.target === window && typeof e.stopImmediatePropagation === 'function') {
+      e.stopImmediatePropagation();
+    }
+  };
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('visibilitychange', stopVisibility, true);
+    window.addEventListener('webkitvisibilitychange', stopVisibility, true);
+    window.addEventListener('blur', stopWindowBlur, true);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', stopVisibility, true);
+    document.addEventListener('webkitvisibilitychange', stopVisibility, true);
+  }
+
+  const origSetTimeout = typeof window.setTimeout === 'function' ? window.setTimeout.bind(window) : setTimeout;
+  const origClearTimeout = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
+  const origRaf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+  const origCancelRaf = typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null;
+  const now = function () {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+      ? performance.now()
+      : Date.now();
+  };
+
+  if (origRaf || typeof origSetTimeout === 'function') {
+    const pending = new Map();
+    let nextId = 1;
+    let probePending = false;
+    let lastProbe = 0;
+    let probeRafId = null;
+    let probeTimerId = null;
+
+    const runEntry = function (id, cb, ts) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+      if (typeof cb === 'function') {
+        cb(typeof ts === 'number' ? ts : now());
+      }
+    };
+
+    const maybeProbeNative = function () {
+      if (!origRaf || probePending) { return; }
+      const t = Date.now();
+      if (t - lastProbe < 2000) { return; }
+      lastProbe = t;
+      probePending = true;
+      let settled = false;
+      probeTimerId = origSetTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        probePending = false;
+        probeTimerId = null;
+        if (probeRafId !== null && origCancelRaf) {
+          try { origCancelRaf(probeRafId); } catch (_) {}
+        }
+        probeRafId = null;
+      }, 50);
+      probeRafId = origRaf(function () {
+        if (settled) { return; }
+        settled = true;
+        if (probeTimerId !== null) {
+          try { origClearTimeout(probeTimerId); } catch (_) {}
+          probeTimerId = null;
+        }
+        probePending = false;
+        probeRafId = null;
+        guard.rafFallbackActive = false;
+      });
+    };
+
+    window.requestAnimationFrame = function requestAnimationFrame(cb) {
+      const id = nextId++;
+      const entry = { rafId: null, timerId: null };
+      pending.set(id, entry);
+      if (guard.rafFallbackActive || !origRaf) {
+        if (origRaf) { maybeProbeNative(); }
+        entry.timerId = origSetTimeout(function () { runEntry(id, cb, now()); }, 16);
+        return id;
+      }
+      entry.timerId = origSetTimeout(function () {
+        guard.rafFallbackActive = true;
+        lastProbe = Date.now();
+        runEntry(id, cb, now());
+      }, 80);
+      entry.rafId = origRaf(function (ts) {
+        runEntry(id, cb, ts);
+      });
+      return id;
+    };
+
+    window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+      const entry = pending.get(id);
+      if (!entry) { return; }
+      pending.delete(id);
+      if (entry.rafId !== null && origCancelRaf) {
+        try { origCancelRaf(entry.rafId); } catch (_) {}
+      }
+      if (entry.timerId !== null) {
+        try { origClearTimeout(entry.timerId); } catch (_) {}
+      }
+    };
+  }
+
+  const wrapAudioContext = function (name) {
+    const Orig = window[name];
+    if (typeof Orig !== 'function' || Orig.__ucBgWrapped) { return; }
+    const Wrapped = function () {
+      const ctx = new Orig(...arguments);
+      try {
+        if (ctx && typeof ctx.addEventListener === 'function' && typeof ctx.resume === 'function') {
+          let lastResume = 0;
+          ctx.addEventListener('statechange', function () {
+            if (ctx.state === 'suspended') {
+              const t = Date.now();
+              if (t - lastResume >= 200) {
+                lastResume = t;
+                try {
+                  const res = ctx.resume();
+                  if (res && typeof res.catch === 'function') { res.catch(function () {}); }
+                } catch (_) {}
+              }
+            }
+          });
+        }
+      } catch (_) {}
+      return ctx;
+    };
+    Wrapped.prototype = Orig.prototype;
+    try { Object.setPrototypeOf(Wrapped, Orig); } catch (_) {}
+    Wrapped.__ucBgWrapped = true;
+    window[name] = Wrapped;
+  };
+  wrapAudioContext('AudioContext');
+  wrapAudioContext('webkitAudioContext');
+})();
+"""
+
 RECORD_MIC_JS = r"""
 const done = arguments[arguments.length - 1];
 const b64 = arguments[0] || '';
 const pad = (typeof arguments[1] === 'number') ? arguments[1] : 0.8;
 const maxDur = (typeof arguments[2] === 'number') ? arguments[2] : 0;
+const range = arguments[3] !== done ? arguments[3] : null;
 (async () => {
   const api = window.__ucRec;
   if (!api) { done({ ok: false, err: 'bootstrap missing' }); return; }
@@ -2563,7 +3033,19 @@ const maxDur = (typeof arguments[2] === 'number') ? arguments[2] : 0;
   const raw = atob(b64);
   const u8 = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
-  const buf = await ctx.decodeAudioData(u8.buffer);
+  let buf = await ctx.decodeAudioData(u8.buffer);
+  if (range) {
+    const start = Math.round(range.start * buf.sampleRate);
+    const end = Math.min(buf.length, Math.round(range.end * buf.sampleRate));
+    if (end <= start || range.end > buf.duration + 0.05) {
+      done({ ok: false, err: 'invalid video cue' }); return;
+    }
+    const clip = ctx.createBuffer(buf.numberOfChannels, end - start, buf.sampleRate);
+    for (let channel = 0; channel < buf.numberOfChannels; channel++) {
+      clip.copyToChannel(buf.getChannelData(channel).subarray(start, end), channel);
+    }
+    buf = clip;
+  }
   await api.ready();
   api.buf = buf;
   api.srcDur = buf.duration;
@@ -3242,6 +3724,26 @@ class VideoDubStrategy(QuestionParserStrategy):
                 return None
 
         rows = container.find_elements(By.CSS_SELECTOR, self.ROW_SELECTOR)
+        try:
+            cues = driver.execute_script("""
+                const root = arguments[0];
+                const video = root.querySelector('video');
+                const url = video?.currentSrc || video?.src || '';
+                if (!/^https?:/i.test(url)) return [];
+                return arguments[1].map(row => {
+                    const key = Object.keys(row).find(k => k.startsWith('__reactFiber$'));
+                    for (let fiber = row[key], depth = 0; fiber && depth < 12;
+                         fiber = fiber.return, depth++) {
+                        const {start, end} = fiber.memoizedProps?.point || {};
+                        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start) {
+                            return {url, start, end};
+                        }
+                    }
+                    return null;
+                });
+            """, container, rows) or []
+        except Exception:
+            cues = []
         items = []
         for idx, row in enumerate(rows):
             try:
@@ -3261,6 +3763,10 @@ class VideoDubStrategy(QuestionParserStrategy):
                 'element': row,
                 'row_index': idx,
             })
+            if idx < len(cues) and cues[idx]:
+                items[-1]['url'] = cues[idx]['url']
+                items[-1]['video_cue'] = {key: cues[idx][key] for key in ('start', 'end')}
+                items[-1]['needs_tts'] = False
         if not items:
             return None
 
@@ -3350,9 +3856,13 @@ class TextInputStrategy(QuestionParserStrategy):
                 return True
 
         if len(textareas) == 1:
-            rows = textareas[0].get_attribute('rows')
+            rows_raw = textareas[0].get_attribute('rows')
+            try:
+                rows_num = int(rows_raw) if rows_raw is not None else 0
+            except (TypeError, ValueError):
+                rows_num = 0
             is_scoop = container.find_elements(By.CSS_SELECTOR, '.fe-scoop, .question-common-abs-scoop')
-            if rows and int(rows) >= 5 and is_scoop:
+            if rows_num >= 5 and is_scoop:
                 return True
 
         return False
@@ -3667,15 +4177,10 @@ class FillInStrategy(QuestionParserStrategy):
             inputs = MatchingStrategy._sort_inputs(scoops)
         else:
             inputs = WebDriverHelper.safe_find_elements(driver, self.FILL_INPUTS, container)
-        visible_inputs = []
-        for inp in inputs:
-            try:
-                if inp.getClientRects():
-                    visible_inputs.append(inp)
-            except Exception:
-                continue
-        if visible_inputs:
-            inputs = visible_inputs
+        visible_inputs = [inp for inp in inputs if _is_element_visible(driver, inp)]
+        if not visible_inputs:
+            return None
+        inputs = visible_inputs
 
         blanks = []
         segments = MatchingStrategy._container_segments(driver, container)
@@ -3794,6 +4299,7 @@ class VideoStrategy(QuestionParserStrategy):
         has_real_questions = (
                 container.find_elements(By.CSS_SELECTOR,
                                         '.question-common-abs-choice:not(.popupBox *), '
+                                        '.question-common-abs-banked-cloze:not(.popupBox *), '
                                         '.question-inputbox:not(.popupBox *), '
                                         '.option-wrap:not(.popupBox *), '
                                         '.fe-scoop') or
@@ -3834,12 +4340,13 @@ class VocabularyFlashcardStrategy(QuestionParserStrategy):
 
         return False
 
-    def parse(self, container, driver, question_number: int, direction: str = "") -> Optional[Question]:
+    def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         return Question(
             number=question_number,
             text="单词闪卡",
             q_type=QuestionType.VOCABULARY_FLASHCARD,
-            element=container
+            element=container,
+            directions=directions,
         )
 
 
@@ -4659,7 +5166,7 @@ class PromptBuilder:
             lines.append(f"     {opt.letter}. {opt.text}")
         lines.extend([
             "   请判断每个提示对应哪个选项（同一选项不应重复使用），",
-            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1.D 2.C 3.A 4.B（共 {len(prompts)} 组）",
+            f"   只返回 {{提示序号}}.{{选项字母}}，例如 1. D 2. C 3. A 4. B（共 {len(prompts)} 组）",
             "",
         ])
         return lines
@@ -4675,7 +5182,7 @@ class PromptBuilder:
             lines.append(f"   空{item['index'] + 1}: {item.get('statement', '')}")
         lines.extend([
             "   请根据音频/视频转写判断每个人说了哪一句，",
-            f"   只返回 {{空号}}.{{字母}}，例如 1.A 2.C（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 {{空号}}.{{字母}}，例如 1. A 2. C（共 {len(q.banked_blanks)} 个空）",
             "   同一个字母可以在不同题里重复使用，但如果人数与陈述数相同则不要重复。",
             "",
         ])
@@ -4696,7 +5203,7 @@ class PromptBuilder:
         lines.extend([
             "",
             "   要求：每条陈述只填一个段落字母，不要写单词或句子；同一个段落可以被多条陈述重复选用。",
-            f"   只返回 空号.字母，例如 1.{letters[0]} 2.{letters[-1]}（共 {len(q.banked_blanks)} 个空）",
+            f"   只返回 空号.字母，例如 1. {letters[0]} 2. {letters[-1]}（共 {len(q.banked_blanks)} 个空）",
             "",
         ])
         return lines
@@ -4822,9 +5329,9 @@ class PromptBuilder:
 
         if is_phrase:
             lines.append("1. 必须填写完整短语（不要只填部分）")
-            lines.append("2. 按顺序给出答案，格式：1.in advance 2.make the most of ...")
+            lines.append("2. 按顺序给出答案，格式：1. in advance 2. make the most of ...")
         else:
-            lines.append("1. 按顺序给出答案，格式：1.word1 2.word2 ...")
+            lines.append("1. 按顺序给出答案，格式：1. word1 2. word2 ...")
 
         lines.append("")
         return lines
@@ -5000,11 +5507,11 @@ class PromptBuilder:
         has_multiple = QuestionType.MULTIPLE_CHOICE in type_counts
 
         if has_single and not has_multiple:
-            lines.append("单选题: 直接返回选项字母，如：A 或 1.A")
+            lines.append("单选题: 直接返回选项字母，如：A 或 1. A")
             lines.append("注意：每道题只选一个答案！")
 
         elif has_multiple and not has_single:
-            lines.append("多选题: 返回多个字母，如：AB 或 1.AB")
+            lines.append("多选题: 返回多个字母，如：AB 或 1. AB")
             lines.append("注意：每道题可能有一个或多个正确答案！")
 
         elif has_single and has_multiple:
@@ -5015,7 +5522,7 @@ class PromptBuilder:
             lines.append("判断依据：题目明确标注'多选'或有多个正确选项时选多个，否则单选")
 
         if QuestionType.BANKED_CLOZE in type_counts or QuestionType.DROPDOWN_SELECT in type_counts:
-            lines.append("选词/选择填空: 1.答案1 2.答案2 ...（答案可以是多词短语）")
+            lines.append("选词/选择填空: 1. 答案1 2. 答案2 ...（答案可以是多词短语）")
 
         if QuestionType.FILL_IN in type_counts:
             lines.append("填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（可多词，保留小数）")
@@ -5024,25 +5531,25 @@ class PromptBuilder:
             lines.append("听力/视频填空题: 每空一行，按空号编号：\n1. 答案1\n2. 答案2 ...（照抄转写原文，保留小数）")
 
         if QuestionType.TRUE_FALSE in type_counts:
-            lines.append("判断题: 每题回答 T 或 F，如：1.T 2.F")
+            lines.append("判断题: 每题回答 T 或 F，如：1. T 2. F")
 
         if QuestionType.TEXT in type_counts:
-            lines.append("简答题: 1.答案内容...")
+            lines.append("简答题: 1. 答案内容...")
 
         if QuestionType.MY_VOICE_TEXT in type_counts:
-            lines.append("My voice文字作答: 1.英文介绍内容（500字符以内）")
+            lines.append("My voice文字作答: 1. 英文介绍内容（500字符以内）")
 
         if QuestionType.SORTING in type_counts:
-            lines.append("排序题: 按题号返回排序后的字母，如：1.B E A D C F")
+            lines.append("排序题: 按题号返回排序后的字母，如：1. B E A D C F")
 
         if QuestionType.MATCHING in type_counts:
-            lines.append("匹配题: 每空一个字母，格式：1.B 2.A 3.F（不要写单词）")
+            lines.append("匹配题: 每空一个字母，格式：1. B 2. A 3. F（不要写单词）")
 
         if QuestionType.PARAGRAPH_MATCH in type_counts:
-            lines.append("段落信息匹配: 1.H 2.N ...（只填段落字母，同一段可重复）")
+            lines.append("段落信息匹配: 1. H 2. N ...（只填段落字母，同一段可重复）")
 
         if QuestionType.LINK_MATCH in type_counts:
-            lines.append("连线匹配: 提示序号配选项字母，格式：1.D 2.C 3.A 4.B（不要写选项原文）")
+            lines.append("连线匹配: 提示序号配选项字母，格式：1. D 2. C 3. A 4. B（不要写选项原文）")
 
         lines.append("-" * 50)
         return lines
@@ -5057,7 +5564,7 @@ class PromptBuilder:
             if q.banked_options:
                 lines.append(f"   可选选项: {', '.join(q.banked_options)}")
                 lines.append("   （只能从选项中选择；必要时按语法改变词形，句首记得大写）")
-            lines.append("   要求：按顺序给出答案，格式：1.答案1 2.答案2 ...")
+            lines.append("   要求：按顺序给出答案，格式：1. 答案1 2. 答案2 ...")
             lines.append("")
             return lines
 
@@ -5078,7 +5585,7 @@ class PromptBuilder:
             lines.append(f"   空{i}: {context}")
 
         lines.append("")
-        lines.append("要求：按顺序给出答案，格式：1.do 2.make ...")
+        lines.append("要求：按顺序给出答案，格式：1. do 2. make ...")
         lines.append("")
         return lines
 
@@ -5086,7 +5593,7 @@ class PromptBuilder:
 class AnswerExecutor:
 
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
-    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]'
+    NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])|Blank\s*\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])'
 
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
         self.driver = driver
@@ -5409,14 +5916,19 @@ class AnswerExecutor:
             return None
 
         answer_lower = answer.lower().strip()
+        if not answer_lower:
+            return None
+        valid_options = [opt for opt in options if isinstance(opt, str) and opt.strip()]
+        if not valid_options:
+            return None
 
-        for opt in options:
-            if opt.lower() == answer_lower:
+        for opt in valid_options:
+            if opt.lower().strip() == answer_lower:
                 return answer if not allow_rewrite else opt
 
         if is_phrase_mode:
-            for opt in options:
-                opt_lower = opt.lower()
+            for opt in valid_options:
+                opt_lower = opt.lower().strip()
                 if '...' in opt_lower or '…' in opt_lower or '_' in opt_lower:
                     parts = [p.strip() for p in re.split(r'\.\.\.|…|_', opt_lower) if p.strip()]
                     for part in parts:
@@ -5428,11 +5940,13 @@ class AnswerExecutor:
                     if not allow_rewrite:
                         continue
                     return opt
-                if opt_lower in answer_lower:
+                if opt_lower and opt_lower in answer_lower:
                     return answer
         else:
-            for opt in options:
-                opt_lower = opt.lower()
+            for opt in valid_options:
+                opt_lower = opt.lower().strip()
+                if len(opt_lower) < 2:
+                    continue
                 if answer_lower.startswith(opt_lower[:3]):
                     if (answer_lower == opt_lower + 's' or
                             answer_lower == opt_lower + 'es' or
@@ -5446,7 +5960,7 @@ class AnswerExecutor:
                             answer_lower == opt_lower + opt_lower[-1] + 'ing'):
                         return answer
 
-                if opt_lower.startswith(answer_lower[:3]):
+                if len(answer_lower) >= 2 and opt_lower.startswith(answer_lower[:3]):
                     if (opt_lower == answer_lower + 's' or
                             opt_lower == answer_lower + 'es' or
                             opt_lower == answer_lower + 'd' or
@@ -5539,7 +6053,7 @@ class AnswerExecutor:
 
     @staticmethod
     def _number_prefix_pattern(number: int) -> str:
-        return rf'(?:(?:空\s*)?{number}\s*[.、:：\)\]]|Blank\s*{number}\s*[.、:：\)\]])'
+        return rf'(?:(?:空\s*)?{number}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])|Blank\s*{number}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]]))'
 
     RECORD_LEAD_PAD = 0.8
     RECORD_RETRY_PAD = 1.3
@@ -5994,6 +6508,7 @@ class AnswerExecutor:
             return False
         item = items[idx]
         url = (item.get('url') or '').strip()
+        video_cue = item.get('video_cue')
         max_dur = 0.0
         if url:
             data = self._download_record_audio(url)
@@ -6012,7 +6527,10 @@ class AnswerExecutor:
         last_state = None
         pads = (self.RECORD_LEAD_PAD, self.RECORD_RETRY_PAD) if url else (self.RECORD_LEAD_PAD,)
         for pad in pads:
-            state = self.driver.execute_async_script(RECORD_MIC_JS, payload, pad, max_dur)
+            args = (payload, pad, max_dur)
+            if video_cue:
+                args += (video_cue,)
+            state = self.driver.execute_async_script(RECORD_MIC_JS, *args)
             if not state or not state.get("ok"):
                 print(f"\t第 {idx + 1} 条: 音频注入失败 {state}")
                 return False
@@ -6497,7 +7015,7 @@ class AnswerExecutor:
     @staticmethod
     def _clean_direct_text_answer(answer: str) -> str:
         answer = re.sub(r'^(My voice文字作答|简答题|答案|Answer)[：:]\s*', '', answer.strip(), flags=re.I)
-        answer = re.sub(r'^\d+\s*[.、)\]]\s*', '', answer).strip()
+        answer = re.sub(r'^\d+\s*(?:\.(?!\d)|[、)\]])\s*', '', answer).strip()
         return answer
 
     @staticmethod
@@ -6580,18 +7098,51 @@ class AnswerExecutor:
 
     @staticmethod
     def _parse_matching_letters(answer: str, total: int, pool: List[str]) -> List[str]:
-        text = (answer or "").upper()
-        valid = set(pool) if pool else set("ABCDEFGH")
+        raw = str(answer or "")
+        valid = {str(ch).upper() for ch in pool if str(ch).strip()} if pool else set("ABCDEFGH")
 
         numbered = {}
-        for num, letter in re.findall(r'(?:^|[\s,;，；])(\d{1,2})\s*[.、:：)）=\-]?\s*([A-H])(?![A-Z])', text):
-            idx = int(num) - 1
-            if 0 <= idx < total and letter in valid:
-                numbered.setdefault(idx, letter)
+        # 要求编号后带显式分隔符且仅匹配单字母选项，兼容 "1. A：说明"、"1.A、2.B"，同时避免误抓英文正文冠词 "a"
+        for match in re.finditer(
+            r'(?:^|[\s,;，；、])(\d{1,2})\s*[.、:：)）=\-]\s*([A-Za-z])(?=$|[\s,.;:：，；、)）\]\n（(])',
+            raw,
+        ):
+            idx = int(match.group(1)) - 1
+            letter = match.group(2)
+            up = letter.upper()
+            if 0 <= idx < total and up in valid:
+                # 排除紧跟英文正文词的小写冠词（如 "1. a big house"），但保留纯字母答案 "1. a"
+                tail = raw[match.end():match.end() + 24]
+                if letter == 'a' and re.match(r'[ \t]+[a-z]{2,}', tail):
+                    continue
+                numbered.setdefault(idx, up)
         if numbered:
             return [numbered.get(i, "") for i in range(total)]
 
-        seq = [ch for ch in re.findall(r'[A-H]', text) if ch in valid]
+        # 无编号兜底：先剥离 "Answer:" / "答案：" 前缀，兼容紧凑字母序列（如 "ABCD"）与分隔字母行，忽略英文正文行
+        seq = []
+        for line in raw.splitlines():
+            cleaned = re.sub(
+                r'^(?:答案|参考答案|Answer|Answers|Result)\s*[：:]\s*',
+                '',
+                line.strip(),
+                flags=re.I,
+            ).strip()
+            if not cleaned:
+                continue
+            if re.fullmatch(r'[A-Z]{2,}', cleaned) and all(ch in valid for ch in cleaned):
+                seq.extend(cleaned)
+                continue
+            if re.fullmatch(r'[a-z]{2,}', cleaned) and len(cleaned) == total \
+                    and all(ch.upper() in valid for ch in cleaned):
+                seq.extend(cleaned.upper())
+                continue
+            if re.search(r'[A-Za-z]{2,}', cleaned):
+                continue
+            for ch in re.findall(r'(?<![A-Za-z])([A-Za-z])(?![A-Za-z])', cleaned):
+                up = ch.upper()
+                if up in valid:
+                    seq.append(up)
         if len(seq) >= total:
             seq = seq[:total]
         return seq or []
@@ -6696,40 +7247,107 @@ class AnswerExecutor:
                 hits.append(opt.letter.upper())
         return list(dict.fromkeys(hits))
 
+    _TRAILING_NOTE_LINE_RE = re.compile(
+        r'\r?\n(?:[ \t]*\r?\n)*(?:[ \t]*[-—_*]{3,}[ \t]*\r?\n(?:[ \t]*\r?\n)*)?'
+        r'[ \t]*(?:>[ \t]*)?(?:[-*•][ \t]+)?'
+        r'(?:[\(\[（【][ \t]*)?'
+        r'(?:\*{1,2}|_{1,2})?'
+        r'(?:(?:注|注意|说明|备注|附注|提示|补充说明|补充|温馨提示|notes?|ps)(?:\*{1,2}|_{1,2})?[ \t]*[:：]'
+        r'|p\.s\.(?:\*{1,2}|_{1,2})?(?:[ \t]*[:：]|[ \t]+))',
+        re.IGNORECASE,
+    )
+    _TRAILING_INLINE_NOTE_RE = re.compile(
+        r'[ \t]*(?:（(?:注|注意|说明|备注|附注|提示)\s*[：:][^）]*）'
+        r'|\((?:注|注意|说明|备注|附注|提示|notes?)\s*[：:][^)]*\))\s*$',
+        re.IGNORECASE,
+    )
+    _HAS_NUMBERED_ANSWER_RE = re.compile(
+        r'(?:^|[\s：:])(?:(?:空|Blank)\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])',
+        re.IGNORECASE,
+    )
+    _NEXT_NUMBERED_LINE_RE = re.compile(
+        r'\r?\n[ \t]*(?:(?:空|Blank)\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_trailing_ai_notes(cls, answer: str) -> str:
+        """剥离 AI 在填空答案末尾追加的「注：…… / Note: ...」等说明行，避免污染最后一个空。"""
+        text = (answer or '').strip()
+        if not text:
+            return ''
+        for match in cls._TRAILING_NOTE_LINE_RE.finditer(text):
+            before = text[:match.start()]
+            if not before.strip():
+                continue
+            # 若说明行出现在编号答案之前（如「选词填空\n说明：以下是答案\n1. a」），则跳过
+            after = text[match.end():]
+            if not cls._HAS_NUMBERED_ANSWER_RE.search(before) and cls._NEXT_NUMBERED_LINE_RE.search(after):
+                continue
+            text = before.rstrip()
+            break
+        inline_stripped = cls._TRAILING_INLINE_NOTE_RE.sub('', text).rstrip()
+        return inline_stripped if inline_stripped else text
+
     @staticmethod
     def _split_numbered_answers(answer: str, expected_count: int) -> List[str]:
+        text = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         text = re.sub(
-            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I
+            rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', text.strip(), flags=re.I
         )
         token_re = re.compile(
-            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|[、:：\)\]])', re.I
+            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：\)\]])', re.I
         )
-        tokens = [(int(m.group(1)), m.start(), m.end()) for m in token_re.finditer(text)]
-        if not tokens:
-            return []
 
-        chosen = {}
-        cursor = 0
-        for number in range(1, expected_count + 1):
-            candidates = [t for t in tokens if t[0] == number and t[1] >= cursor]
-            if not candidates:
+        def _collect(tokens: List[Tuple[int, int, int, bool]], require_unambiguous: bool = False) -> List[str]:
+            if not tokens:
                 return []
-            chosen[number] = candidates[0]
-            cursor = candidates[0][2]
+            chosen = {}
+            cursor = 0
+            for number in range(1, expected_count + 1):
+                candidates = [t for t in tokens if t[0] == number and t[1] >= cursor]
+                if not candidates:
+                    return []
+                chosen[number] = candidates[0]
+                cursor = candidates[0][2]
 
-        result = []
-        for number in range(1, expected_count + 1):
-            start = chosen[number][2]
-            end = chosen[number + 1][1] if number < expected_count else len(text)
-            value = re.sub(r'[\s,，;；]+$', '', text[start:end].strip())
-            if not value:
+            if require_unambiguous and not any(chosen[number][3] for number in range(1, expected_count + 1)):
                 return []
-            result.append(value)
-        return result
+
+            result = []
+            for number in range(1, expected_count + 1):
+                start = chosen[number][2]
+                end = chosen[number + 1][1] if number < expected_count else len(text)
+                value = re.sub(r'[\s,，;；]+$', '', text[start:end].strip())
+                if not value:
+                    return []
+                result.append(value)
+            return result
+
+        tokens = [(int(m.group(1)), m.start(), m.end(), True) for m in token_re.finditer(text)]
+        result = _collect(tokens)
+        if result:
+            return result
+
+        line_token_re = re.compile(
+            r'^[ \t]*(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d)|:(?!\d)|[、：\)\]])',
+            re.I | re.M,
+        )
+        line_tokens: List[Tuple[int, int, int, bool]] = []
+        for m in line_token_re.finditer(text):
+            after = text[m.end():]
+            is_ambiguous_dot = (
+                m.group(0).rstrip().endswith('.')
+                and bool(after[:1].isdigit())
+                and not re.match(r'\d+\.\d', after)
+            )
+            line_tokens.append((int(m.group(1)), m.start(), m.end(), not is_ambiguous_dot))
+        return _collect(line_tokens, require_unambiguous=True)
 
     @staticmethod
     def _parse_banked_answer(answer: str, expected_count: int) -> List[str]:
         result = [''] * expected_count
+        answer = AnswerExecutor._strip_trailing_ai_notes(answer or '')
         answer = AnswerExecutor._normalize_answer_labels(answer)
         answer = re.sub(rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', answer.strip(), flags=re.I)
         numbered = AnswerExecutor._split_numbered_answers(answer, expected_count)
@@ -6878,13 +7496,12 @@ class AnswerExecutor:
                 option_clicked = False
 
                 if target_text:
-                    option_selectors = [
-                        f'.ant-dropdown-menu-item:contains("{target_text}")',
-                        f'.ant-select-item-option:contains("{target_text}")',
-                        f'.ant-dropdown-menu-item[title="{target_text}"]',
-                        '//li[contains(@class,"ant-dropdown-menu-item") and contains(text(),"{}")]'.format(target_text),
-                        '//div[contains(@class,"ant-select-item-option-content") and contains(text(),"{}")]'.format(target_text)
-                    ]
+                    # 统一使用静态 CSS 选择器获取候选项并在 Python 侧比对，避免引号/方括号破坏 XPath/CSS 选择器
+                    option_item_selectors = (
+                        '.ant-dropdown-menu-item',
+                        '.ant-select-item-option',
+                        '[role="option"], .ant-select-item-option, .ant-dropdown-menu-item, li[class*="option"]',
+                    )
 
                     def _pick_matching_option(candidates):
                         target_lower = target_text.lower()
@@ -6892,54 +7509,42 @@ class AnswerExecutor:
                         for exact in (True, False):
                             for opt in visible:
                                 label = (opt.text or '').strip()
-                                if not label:
+                                title_attr = (opt.get_attribute('title') or '').strip()
+                                candidate_texts = [t for t in (label, title_attr) if t]
+                                if not candidate_texts:
                                     continue
-                                label_lower = label.lower()
-                                if (label_lower == target_lower) if exact else (target_lower in label_lower):
-                                    return opt, label
+                                for cand in candidate_texts:
+                                    cand_lower = cand.lower()
+                                    if (cand_lower == target_lower) if exact else (target_lower in cand_lower):
+                                        return opt, (label or title_attr)
                         return None, ""
 
-                    for selector in option_selectors[:3]:
+                    def _click_option_element(opt_el) -> bool:
                         try:
-                            options = self.driver.find_elements(
-                                By.CSS_SELECTOR,
-                                selector.replace(f':contains("{target_text}")', ''))
+                            ActionChains(self.driver).move_to_element(opt_el).click().perform()
+                            return True
+                        except Exception:
+                            try:
+                                opt_el.click()
+                                return True
+                            except Exception:
+                                try:
+                                    self.driver.execute_script("arguments[0].click();", opt_el)
+                                    return True
+                                except Exception:
+                                    return False
+
+                    for selector in option_item_selectors:
+                        try:
+                            options = self.driver.find_elements(By.CSS_SELECTOR, selector)
                             opt, label = _pick_matching_option(options)
-                            if opt is not None:
-                                ActionChains(self.driver).move_to_element(opt).click().perform()
+                            if opt is not None and _click_option_element(opt):
                                 print(f"         点击选项: {label[:20]}")
                                 clicked_label = label
                                 option_clicked = True
                                 break
                         except Exception:
                             continue
-
-                    if not option_clicked:
-                        try:
-                            opt, label = _pick_matching_option(self.driver.find_elements(
-                                By.CSS_SELECTOR,
-                                '[role="option"], .ant-select-item-option, '
-                                '.ant-dropdown-menu-item, li[class*="option"]'))
-                            if opt is not None:
-                                ActionChains(self.driver).move_to_element(opt).click().perform()
-                                print(f"         通用候选项点击: {label[:20]}")
-                                clicked_label = label
-                                option_clicked = True
-                        except Exception:
-                            pass
-
-                    if not option_clicked:
-                        for xpath in option_selectors[3:]:
-                            try:
-                                option = self.driver.find_element(By.XPATH, xpath)
-                                if option.is_displayed():
-                                    ActionChains(self.driver).move_to_element(option).click().perform()
-                                    print(f"         XPath点击选项")
-                                    clicked_label = (option.text or '').strip()
-                                    option_clicked = True
-                                    break
-                            except Exception:
-                                continue
 
                 if not option_clicked and option_index >= 0:
                     try:
@@ -7191,6 +7796,7 @@ class PublishPlayer:
 
     @staticmethod
     def reset(driver) -> None:
+        _set_publish_iframe_depth(driver, 0)
         try:
             driver.switch_to.default_content()
         except Exception:
@@ -7255,21 +7861,82 @@ class PublishPlayer:
         return re.sub(r'\s+', '', text)
 
 
+_PUBLISH_IFRAME_DEPTHS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_PUBLISH_IFRAME_DEPTH_FALLBACK: Dict[int, int] = {}
+
+
+def _get_publish_iframe_depth(driver: Any) -> int:
+    if driver is None:
+        return 0
+    try:
+        return int(_PUBLISH_IFRAME_DEPTHS.get(driver, 0))
+    except TypeError:
+        return int(_PUBLISH_IFRAME_DEPTH_FALLBACK.get(id(driver), 0))
+
+
+def _set_publish_iframe_depth(driver: Any, value: int) -> None:
+    if driver is None:
+        return
+    depth = max(0, int(value))
+    try:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTHS.pop(driver, None)
+        else:
+            _PUBLISH_IFRAME_DEPTHS[driver] = depth
+    except TypeError:
+        if depth == 0:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK.pop(id(driver), None)
+        else:
+            _PUBLISH_IFRAME_DEPTH_FALLBACK[id(driver)] = depth
+
+
 class PublishFrameContext:
+    """新版播放器 iframe 上下文（按 driver 隔离嵌套深度，避免内层退出把外层切回顶层文档）。"""
 
     def __init__(self, driver):
         self.driver = driver
         self.entered = False
+        self._nested = False
+
+    @staticmethod
+    def _currently_in_iframe(driver) -> bool:
+        if driver is None:
+            return False
+        try:
+            return driver.execute_script("return window !== window.top;") is True
+        except Exception:
+            return False
 
     def __enter__(self):
+        depth = _get_publish_iframe_depth(self.driver)
+        if depth > 0 and self._currently_in_iframe(self.driver):
+            _set_publish_iframe_depth(self.driver, depth + 1)
+            self._nested = True
+            self.entered = True
+            return self
+        _set_publish_iframe_depth(self.driver, 0)
         self.entered = self.enter()
         return self
 
     def __exit__(self, *_exc):
-        PublishPlayer.reset(self.driver)
+        depth = _get_publish_iframe_depth(self.driver)
+        if self._nested:
+            _set_publish_iframe_depth(self.driver, max(0, depth - 1))
+            return False
+        if self.entered:
+            new_depth = max(0, depth - 1)
+            _set_publish_iframe_depth(self.driver, new_depth)
+            if new_depth == 0:
+                PublishPlayer.reset(self.driver)
+        elif depth == 0:
+            PublishPlayer.reset(self.driver)
         return False
 
     def enter(self) -> bool:
+        if self._currently_in_iframe(self.driver):
+            self.entered = True
+            _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
+            return True
         for _ in range(3):
             frame = PublishPlayer.find_frame(self.driver)
             if frame is None:
@@ -7277,6 +7944,7 @@ class PublishFrameContext:
             try:
                 self.driver.switch_to.frame(frame)
                 self.entered = True
+                _set_publish_iframe_depth(self.driver, max(1, _get_publish_iframe_depth(self.driver)))
                 return True
             except Exception:
                 time.sleep(0.5)
@@ -7374,8 +8042,18 @@ class PublishTaskScope:
                 [...document.querySelectorAll('[data-lexical-node-anchor]')]
                     .find(el => el.dataset.lexicalNodeAnchor === id);
             if (location.href.split('#')[0] !== url) return null;
-            const start = startId ? find(startId) : null, end = endId ? find(endId) : null;
+            const start = startId ? find(startId) : null;
+            let end = endId ? find(endId) : null;
             if ((startId && !start) || (endId && !end)) return null;
+            // 若捕获范围时下一同级/上级标题尚未懒加载（endId 为空），选择时动态补算上界，防止跨节误触（如 Vocabulary 越界到 Unit test）
+            if (!end && start && !blockOnly && /^H[1-6]$/.test(start.tagName)) {
+                const root = start.closest('.editor-content') || document.body;
+                const rank = Number(start.tagName.slice(1));
+                end = [...root.querySelectorAll('h1,h2,h3,h4,h5,h6')].find(el =>
+                    !el.closest('[data-ipublish-question-group-type]') &&
+                    Number(el.tagName.slice(1)) <= rank &&
+                    (start.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) || null;
+            }
             if (end && !(start.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_FOLLOWING))
                 return null;
             return groups.map(group => {
@@ -7441,6 +8119,10 @@ class PublishQuestionParser:
         self.driver = driver
         self.unsupported: List[str] = []
         self.passages: List[str] = []
+        # 采集日志：本次 collect_groups 中因缺少题组类型属性被跳过的元素
+        self.missing_group_type_count = 0
+        self.missing_group_type_sample: Dict[str, str] = {}
+        self.missing_group_type_logged = False
 
     @classmethod
     def classify_group(cls, group_type: str) -> str:
@@ -7448,6 +8130,8 @@ class PublishQuestionParser:
 
     def collect_groups(self) -> List[Dict[str, Any]]:
         groups = []
+        missing_type = 0
+        missing_sample: Dict[str, str] = {}
         try:
             elements = self.driver.find_elements(By.CSS_SELECTOR, PublishPlayer.GROUP_CSS)
         except Exception:
@@ -7455,6 +8139,17 @@ class PublishQuestionParser:
         for element in elements:
             group_type = (element.get_attribute('data-ipublish-question-group-type') or '').strip()
             if not group_type:
+                missing_type += 1
+                if not missing_sample and not self.missing_group_type_logged:
+                    try:
+                        sample_class = (element.get_attribute('class') or '').strip()[:80]
+                    except Exception:
+                        sample_class = ''
+                    try:
+                        sample_text = self.element_text(element, 40)
+                    except Exception:
+                        sample_text = ''
+                    missing_sample = {'class': sample_class, 'text': sample_text}
                 continue
             try:
                 visible = element.is_displayed()
@@ -7466,6 +8161,16 @@ class PublishQuestionParser:
                 'kind': self.classify_group(group_type),
                 'visible': visible,
             })
+        self.missing_group_type_count = missing_type
+        if missing_sample:
+            self.missing_group_type_sample = missing_sample
+        if missing_type and not self.missing_group_type_logged:
+            self.missing_group_type_logged = True
+            sample = self.missing_group_type_sample or {}
+            print(f"    [采集] collect_groups 跳过 {missing_type} 个缺 "
+                  f"data-ipublish-question-group-type 的容器"
+                  f"（样例 class={sample.get('class') or '(空)'} "
+                  f"文本={sample.get('text') or '(空)'}）")
         return groups
 
     def submit_button(self, group):
@@ -7515,9 +8220,39 @@ class PublishQuestionParser:
             text = ''
         if not text.strip():
             try:
-                text = self.driver.execute_script(
-                    'return arguments[0] && arguments[0].innerText ? arguments[0].innerText : "";',
-                    element) or ''
+                text = self.driver.execute_script("""
+                    const el = arguments[0];
+                    if (!el) return "";
+                    if (el.innerText && el.innerText.trim()) return el.innerText;
+                    const isHidden = node => {
+                        if (!node || node.nodeType !== 1) return false;
+                        if (node.hasAttribute('hidden')) return true;
+                        if (String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+                        const tag = (node.tagName || '').toUpperCase();
+                        if (tag === 'SCRIPT' || tag === 'STYLE') return true;
+                        if (node.style && node.style.display === 'none') return true;
+                        try {
+                            const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
+                            if (cs && cs.display === 'none') return true;
+                        } catch (e) {}
+                        return false;
+                    };
+                    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                        if (isHidden(cur)) return "";
+                    }
+                    const parts = [];
+                    const walk = node => {
+                        if (!node) return;
+                        if (node.nodeType === 3) {
+                            if (node.nodeValue) parts.push(node.nodeValue);
+                            return;
+                        }
+                        if (node.nodeType !== 1 || isHidden(node)) return;
+                        for (const child of node.childNodes) walk(child);
+                    };
+                    walk(el);
+                    return parts.join('');
+                """, element) or ''
             except Exception:
                 text = ''
         return self.clean_text(text, limit)
@@ -7621,12 +8356,25 @@ class PublishQuestionParser:
             blocks = self.driver.execute_script("""
                 const block = arguments[0].closest('[data-lexical-node-type="question-block"]');
                 const parts = [];
+                let skipped = 0;
                 for (let el = block && block.previousElementSibling; el && parts.length < 12;
                      el = el.previousElementSibling) {
                     const type = el.getAttribute('data-lexical-node-type') || '';
-                    if (!/^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) &&
-                        !/^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName)) break;
+                    // 跳过不可见的 anchor 占位节点（Lexical 用它做定位，没有任何文本）
+                    if (type === 'anchor') {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
+                    const isBodyBlock =
+                        /^(base-paragraph|paragraph|highlight-block|table|list)$/.test(type) ||
+                        /^(P|TABLE|UL|OL|BLOCKQUOTE)$/.test(el.tagName);
+                    if (!isBodyBlock) break;
                     if (el.querySelector('[data-ipublish-question-group-type]')) break;
+                    // 跳过只含空白/anchor 的空段落，继续向前找真正的题干
+                    if (!(el.innerText || '').trim()) {
+                        if (++skipped > 8) break;
+                        continue;
+                    }
                     parts.unshift(el);
                 }
                 return parts;
@@ -7719,8 +8467,10 @@ class PublishQuestionParser:
             if not text and len(nodes) == 1:
                 text = self.group_direction(group)
             options = self._choice_options(node)
-            if not text or not options:
+            if not options:
                 continue
+            if not text:
+                text = f"Question {start_number + len(questions)}"
             questions.append(Question(
                 number=start_number + len(questions),
                 text=text,
@@ -7735,6 +8485,10 @@ class PublishQuestionParser:
 
     def _parse_record(self, group, start_number: int, group_type: str = '') -> List[Question]:
         questions = []
+        try:
+            g_key = self.group_key(group)
+        except Exception:
+            g_key = ''
         nodes = self._question_nodes(group)
         for node in nodes:
             buttons = node.find_elements(
@@ -7753,13 +8507,22 @@ class PublishQuestionParser:
             if group_type == 'vocabulary_group':
                 samples = node.find_elements(By.CSS_SELECTOR, '[class*="q-oral-vocabulary-content_media"] audio')
             url = samples[0].get_attribute('src') if samples else ''
+            try:
+                qid = (node.get_attribute('data-question-id') or '').strip()
+            except Exception:
+                qid = ''
             questions.append(Question(
                 number=start_number + len(questions), text=text,
                 q_type=QuestionType.RECORD, element=node, group=group,
+                question_id=qid, group_key=g_key,
                 record_items=[{'url': url or '', 'element': buttons[0],
-                               'text': '' if group_type == 'oral_sentence_scoop_group' and not url else text,
+                               'text': '' if group_type in (
+                                   'oral_sentence_scoop_group', 'oral_personal_state_group'
+                               ) and not url else text,
                                'sample': samples[0] if samples else None,
-                               'group_type': group_type}],
+                               'group_type': group_type,
+                               'question_id': qid,
+                               'group_key': g_key}],
             ))
         return questions
 
@@ -7808,14 +8571,14 @@ class PublishQuestionParser:
                 letter = chr(65 + len(options))
             try:
                 classes = ((letter_element.get_attribute('class') or '') + ' ' +
-                           (row.get_attribute('class') or '')).lower()
+                           (row.get_attribute('class') or ''))
             except Exception:
                 classes = ''
             options.append(Option(
                 letter=letter.upper(),
                 text=option_text,
                 element=letter_element,
-                is_selected='selected' in classes or 'sele' in classes,
+                is_selected=_is_selected_css_classes(classes, include_sele_token=True),
             ))
         return options
 
@@ -7854,14 +8617,14 @@ class PublishQuestionParser:
             if any(option.letter == letter for option in options):
                 continue
             try:
-                classes = (row.get_attribute('class') or '').lower()
+                classes = row.get_attribute('class') or ''
             except Exception:
                 classes = ''
             options.append(Option(
                 letter=letter,
                 text='True' if letter == 'T' else 'False',
                 element=row,
-                is_selected='select' in classes or 'active' in classes,
+                is_selected=_is_selected_css_classes(classes, include_active=True, include_select_token=True),
             ))
         return options
 
@@ -8071,12 +8834,70 @@ class PublishAnswerExecutor(AnswerExecutor):
                 pass
         return False
 
+    def _resolve_record_element(self, q: Question, *, force: bool = False):
+        if not force and q.element is not None:
+            return q.element
+        items = getattr(q, 'record_items', None) or []
+        qid = (getattr(q, 'question_id', '') or (items[0].get('question_id', '') if items else '')).strip()
+        if not qid:
+            return q.element
+        escaped = qid.replace('\\', '\\\\').replace('"', '\\"')
+        selector = f'[data-question-id="{escaped}"]'
+        candidates = []
+        if getattr(q, 'group', None) is not None:
+            try:
+                candidates = q.group.find_elements(By.CSS_SELECTOR, selector) or []
+            except Exception:
+                candidates = []
+        if not candidates:
+            try:
+                candidates = self.driver.find_elements(By.CSS_SELECTOR, selector) or []
+            except Exception:
+                candidates = []
+        for candidate in candidates:
+            try:
+                if candidate.get_attribute('data-option-value'):
+                    continue
+            except Exception:
+                continue
+            q.element = candidate
+            try:
+                parent_group = self.driver.execute_script(
+                    "return arguments[0] && arguments[0].closest ? "
+                    "arguments[0].closest('[data-ipublish-question-group-type]') : null;",
+                    candidate,
+                )
+                if parent_group is not None:
+                    q.group = parent_group
+            except Exception:
+                pass
+            return candidate
+        return q.element
+
     def _answer_record(self, q: Question, answer: str = "") -> bool:
         item = q.record_items[0]
         url = (item.get('url') or '').strip()
-        if url and item.get('sample') and not self.play_material(item['sample']):
-            print("\t样音播放失败")
-            return False
+        sample = item.get('sample')
+        if url and sample and not self.play_material(sample):
+            fresh_node = self._resolve_record_element(q, force=True)
+            group_type = item.get('group_type', '')
+            sample_sel = (
+                '[class*="q-oral-vocabulary-content_media"] audio'
+                if group_type == 'vocabulary_group'
+                else '[class*="answer_sample-audio-wrapper"] audio'
+            )
+            retried = False
+            if fresh_node is not None:
+                try:
+                    samples = fresh_node.find_elements(By.CSS_SELECTOR, sample_sel)
+                except Exception:
+                    samples = []
+                if samples:
+                    item['sample'] = samples[0]
+                    retried = self.play_material(samples[0])
+            if not retried:
+                print("\t样音播放失败")
+                return False
         if url:
             data = self._download_record_audio(url)
         else:
@@ -8086,15 +8907,23 @@ class PublishAnswerExecutor(AnswerExecutor):
             return False
         started = False
         try:
-            prep = self.driver.execute_script(r"""
-                const boxes = arguments[0].querySelectorAll('[class*="i-record-count-down_title-wrapper"]');
-                for (const box of boxes) {
-                    const text = (box.innerText || '').replace(/\s/g, '');
-                    const match = text.match(/准备时长(\d{2}):(\d{2})/);
-                    if (match) return Number(match[1]) * 60 + Number(match[2]);
-                }
-                return 3;
-            """, q.element)
+            prep = 3
+            for attempt in range(2):
+                root = self._resolve_record_element(q, force=(attempt > 0))
+                try:
+                    prep = self.driver.execute_script(r"""
+                        const boxes = arguments[0].querySelectorAll('[class*="i-record-count-down_title-wrapper"]');
+                        for (const box of boxes) {
+                            const text = (box.innerText || '').replace(/\s/g, '');
+                            const match = text.match(/准备时长(\d{2}):(\d{2})/);
+                            if (match) return Number(match[1]) * 60 + Number(match[2]);
+                        }
+                        return 3;
+                    """, root)
+                    break
+                except StaleElementReferenceException:
+                    if attempt > 0:
+                        raise
             prep = max(0.0, min(float(prep), 30.0))
             state = self.driver.execute_async_script(
                 RECORD_MIC_JS, base64.b64encode(data).decode(),
@@ -8144,25 +8973,43 @@ class PublishAnswerExecutor(AnswerExecutor):
         return False
 
     def _click_publish_record(self, q: Question) -> bool:
-        buttons = q.element.find_elements(
-            By.CSS_SELECTOR,
-            '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
-            '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
-        return bool(buttons and WebDriverHelper.safe_click(self.driver, buttons[0]))
+        for attempt in range(2):
+            root = self._resolve_record_element(q, force=(attempt > 0))
+            if root is None:
+                return False
+            try:
+                buttons = root.find_elements(
+                    By.CSS_SELECTOR,
+                    '[class*="i-record_record-wave-wrapper"], [class*="result_re-record-wrapper"], '
+                    '[class*="i-oral-reply_oral-base-re-record-wrapper"]')
+                return bool(buttons and WebDriverHelper.safe_click(self.driver, buttons[0]))
+            except StaleElementReferenceException:
+                if attempt > 0:
+                    raise
+        return False
 
     def _publish_record_state(self, q: Question) -> Dict[str, Any]:
-        return self.driver.execute_script("""
-            const root = arguments[0];
-            return {
-                calls: (window.__ucRec && window.__ucRec.calls) || 0,
-                uploaded: Array.from(root.querySelectorAll('audio[src]'))
-                    .filter(audio => !audio.closest('[class*="answer_sample-audio-wrapper"], ' +
-                        '[class*="sample-audio"], [class*="q-oral-vocabulary-content_media"], ' +
-                        '[data-lexical-node-type="insert-audio"]'))
-                    .map(audio => audio.getAttribute('src') || '')
-                    .filter(src => /^https?:/i.test(src))
-            };
-        """, q.element) or {}
+        for attempt in range(2):
+            root = self._resolve_record_element(q, force=(attempt > 0))
+            if root is None:
+                return {}
+            try:
+                return self.driver.execute_script("""
+                    const root = arguments[0];
+                    return {
+                        calls: (window.__ucRec && window.__ucRec.calls) || 0,
+                        uploaded: Array.from(root.querySelectorAll('audio[src]'))
+                            .filter(audio => !audio.closest('[class*="answer_sample-audio-wrapper"], ' +
+                                '[class*="sample-audio"], [class*="q-oral-vocabulary-content_media"], ' +
+                                '[data-lexical-node-type="insert-audio"]'))
+                            .map(audio => audio.getAttribute('src') || '')
+                            .filter(src => /^https?:/i.test(src))
+                    };
+                """, root) or {}
+            except StaleElementReferenceException:
+                if attempt > 0:
+                    raise
+        return {}
 
     def publish_record_uploaded(self, q: Question) -> bool:
         return bool(self._publish_record_state(q).get('uploaded'))
@@ -8284,10 +9131,11 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     LINK_ONCE_JS = """
     const group = arguments[0];
-    const sourceId = arguments[1];
-    const targetId = arguments[2];
+    const sourceId = String(arguments[1] || '');
+    const targetId = String(arguments[2] || '');
     const steps = 12;
-    const nodeOf = (id) => group.querySelector('.react-flow__node[data-id="' + id + '"]');
+    const allNodes = [...group.querySelectorAll('.react-flow__node')];
+    const nodeOf = (id) => allNodes.find((n) => (n.getAttribute('data-id') || '') === id);
     const sourceNode = nodeOf(sourceId);
     const targetNode = nodeOf(targetId);
     if (!sourceNode || !targetNode) return 'no-node';
@@ -8320,6 +9168,10 @@ class PublishAnswerExecutor(AnswerExecutor):
     """
 
     LINK_EDGES_JS = "return arguments[0].querySelectorAll('.react-flow__edge').length;"
+    LINK_EDGE_WAIT_SECONDS = 1.5
+    LINK_EDGE_POLL_INTERVAL = 0.15
+    LINK_RETRY_DELAY_SECONDS = 0.25
+    LINK_MAX_ATTEMPTS = 2
 
     def _link_stub(self) -> None:
         try:
@@ -8332,6 +9184,35 @@ class PublishAnswerExecutor(AnswerExecutor):
             return int(self.driver.execute_script(self.LINK_EDGES_JS, group) or 0)
         except Exception:
             return 0
+
+    def _wait_link_delay(self, seconds: float) -> bool:
+        if seconds <= 0:
+            return self.stop_requested is not None and self.stop_requested.is_set()
+        if self.stop_requested is not None:
+            return bool(self.stop_requested.wait(seconds))
+        time.sleep(seconds)
+        return False
+
+    def _wait_link_edge_growth(self, group, before: int,
+                               timeout: float = LINK_EDGE_WAIT_SECONDS,
+                               interval: float = LINK_EDGE_POLL_INTERVAL) -> Tuple[int, bool]:
+        now = self._link_edge_count(group)
+        if now > before:
+            return now, False
+        if timeout <= 0 or interval <= 0:
+            return now, False
+        deadline = time.monotonic() + timeout
+        max_polls = max(1, int((timeout + interval - 1e-9) // interval))
+        for _ in range(max_polls):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if self._wait_link_delay(min(interval, remaining)):
+                return now, True
+            now = self._link_edge_count(group)
+            if now > before:
+                return now, False
+        return now, False
 
     @staticmethod
     def _parse_link_answer(answer: str, prompt_count: int,
@@ -8370,18 +9251,39 @@ class PublishAnswerExecutor(AnswerExecutor):
         before = self._link_edge_count(group)
         linked = 0
         for index, letter in pairs:
+            if self.stop_requested is not None and self.stop_requested.is_set():
+                return False
             source = prompts[index]
             target = letter_to_item.get(letter)
             if not target:
                 continue
-            try:
-                result = self.driver.execute_script(
-                    self.LINK_ONCE_JS, group, source.get('id'), target.get('id'))
-            except Exception as exc:
-                print(f"\t连线匹配：{index + 1}→{letter} 异常 {type(exc).__name__}")
+            source_id = str(source.get('id') or '')
+            target_id = str(target.get('id') or '')
+            if not source_id or not target_id:
                 continue
-            time.sleep(0.35)
-            now = self._link_edge_count(group)
+            result = 'error'
+            now = before
+            for link_attempt in range(self.LINK_MAX_ATTEMPTS):
+                if self.stop_requested is not None and self.stop_requested.is_set():
+                    return False
+                try:
+                    result = self.driver.execute_script(
+                        self.LINK_ONCE_JS, group, source_id, target_id)
+                except Exception as exc:
+                    result = f'error:{type(exc).__name__}'
+                    print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次异常 {type(exc).__name__}")
+                else:
+                    if result == 'ok':
+                        now, stopped = self._wait_link_edge_growth(group, before)
+                        if stopped:
+                            return False
+                        if now > before:
+                            break
+                    else:
+                        print(f"\t连线匹配：{index + 1}→{letter} 第 {link_attempt + 1}/{self.LINK_MAX_ATTEMPTS} 次未完成拖拽（{result}）")
+                if link_attempt + 1 < self.LINK_MAX_ATTEMPTS:
+                    if self._wait_link_delay(self.LINK_RETRY_DELAY_SECONDS):
+                        return False
             if result == 'ok' and now > before:
                 linked += 1
                 before = now
@@ -8434,16 +9336,7 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     @staticmethod
     def normalize_true_false(answer: str) -> str:
-        raw = (answer or '').strip()
-        if '正确' in raw or raw in ('对', '是', '√'):
-            return 'T'
-        if '错误' in raw or raw in ('错', '否', '×', '不对'):
-            return 'F'
-        text = re.sub(r'^[\d\s.、):：\]]+', '', raw.upper())
-        match = re.search(r'(?<![A-Z])(TRUE|FALSE|T|F)(?![A-Z])', text)
-        if not match:
-            return ''
-        return 'T' if match.group(1) in ('TRUE', 'T') else 'F'
+        return _normalize_tf_answer(answer)
 
     def _fill_true_false(self, question: Question, answer: str) -> bool:
         letter = self.normalize_true_false(answer)
@@ -8672,6 +9565,13 @@ class PublishAnswerExecutor(AnswerExecutor):
             print(" [dd] 所有打开方式都没能打开弹层")
         return False
 
+    _DROPDOWN_PLACEHOLDER_CHROME = frozenset({
+        '请选择', '请选择...', '请选择…', '请作答', '点击选择',
+        'please select', 'please choose', 'select one', 'choose one',
+        'select an option', 'choose an option', 'click to select',
+        '...', '…', '-', '--',
+    })
+
     def _dropdown_options_from_popup(self) -> List[str]:
         popup = self._visible_dropdown_popup()
         if popup is None:
@@ -8688,7 +9588,9 @@ class PublishAnswerExecutor(AnswerExecutor):
                 text = re.sub(r'\s+', ' ', item.text or '').strip()
             except Exception:
                 continue
-            if text and 2 < len(text) <= 160 and text not in options:
+            if (text and 0 < len(text) <= 160
+                    and text.lower() not in self._DROPDOWN_PLACEHOLDER_CHROME
+                    and text not in options):
                 options.append(text)
         return options
 
@@ -8870,6 +9772,7 @@ class PublishAnswerExecutor(AnswerExecutor):
             messages = []
         if not messages:
             in_content = False
+            prev_depth = _get_publish_iframe_depth(self.driver)
             try:
                 in_content = self.driver.execute_script('return window !== window.top;') is True
                 PublishPlayer.reset(self.driver)
@@ -8877,8 +9780,8 @@ class PublishAnswerExecutor(AnswerExecutor):
             except Exception:
                 messages = []
             finally:
-                if in_content:
-                    PublishFrameContext(self.driver).enter()
+                if in_content and PublishFrameContext(self.driver).enter() and prev_depth > 1:
+                    _set_publish_iframe_depth(self.driver, prev_depth)
         return ' | '.join(messages)
 
     def submit(self, group=None, timeout: float = 20.0, resolver=None) -> bool:
@@ -9001,16 +9904,18 @@ class DiscussionBoardHandler(ContentHandler):
     def handle(self, question: Question) -> bool:
         textarea = self._find_textarea()
         if not textarea:
-            print("     讨论板未找到输入框，跳过")
-            return True
+            print("     讨论板未找到输入框")
+            return False
 
         topic = self._topic_text()
         print(f"     讨论板发帖：{topic[:60]}")
 
         body = self._compose(topic)
         if not body:
-            print("     讨论板内容生成失败，跳过")
-            return True
+            print("     讨论板内容生成失败")
+            return False
+
+        before_count = self._comment_count()
 
         try:
             textarea.click()
@@ -9063,19 +9968,37 @@ class DiscussionBoardHandler(ContentHandler):
             return False
 
         self.stop_requested.wait(2.5)
-        if self._posted_successfully():
+        if self._posted_successfully(before_count=before_count, textarea=textarea):
             print("     讨论板已发布")
             return True
         print("     讨论板发布后未检测到评论，可能被限流或需要人机验证")
         return False
 
-    def _posted_successfully(self) -> bool:
+    def _comment_count(self) -> Optional[int]:
         try:
+            text = self.driver.execute_script("return (document.body && document.body.innerText) || '';") or ''
+            match = re.search(r'全部评论[（(]\s*(\d+)\s*[）)]', text)
+            return int(match.group(1)) if match else None
+        except Exception:
+            return None
+
+    def _posted_successfully(self, before_count: Optional[int] = None, textarea=None) -> bool:
+        try:
+            after_count = self._comment_count()
+            if before_count is not None and after_count is not None:
+                if after_count > before_count:
+                    return True
+            if textarea is not None:
+                try:
+                    val = self.driver.execute_script("return (arguments[0].value || '').trim();", textarea)
+                    if isinstance(val, str) and not val:
+                        return True
+                except Exception:
+                    pass
             return bool(self.driver.execute_script("""
                 const area = document.querySelector('.ds-discussion-bottom textarea, textarea[placeholder*="评论"]');
                 if (area && (area.value || '').trim().length === 0) return true;
-                const text = document.body.innerText || '';
-                return /全部评论（[1-9]/.test(text);
+                return false;
             """))
         except Exception:
             return False
@@ -9257,10 +10180,7 @@ class SelfCheckHandler(ContentHandler):
                     clicked += 1
                     print(f"      勾选: {word or clicked}")
                 else:
-                    self.driver.execute_script("""
-                        arguments[0].click();
-                        arguments[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                    """, icon)
+                    self.driver.execute_script("arguments[0].click();", icon)
                     clicked += 1
                     print(f"      JS勾选: {word or clicked}")
 
@@ -9292,6 +10212,10 @@ class VideoHandler(ContentHandler):
             and (getattr(config, 'model', '') or '').strip()
         )
         self._analyzer_client = OpenAICompatibleClient(config) if ai_ready else None
+        # 保留上游的视频弹窗模型参数降级策略，并复用桌面版 OpenAI 兼容客户端。
+        # 视频弹窗题分析专用参数降级记忆（新版模型常拒绝 max_tokens / temperature）
+        self._popup_use_max_completion_tokens = False
+        self._popup_omit_temperature = False
 
         self.video_transcript = ""
         self.current_video_url = ""
@@ -9717,19 +10641,37 @@ class VideoHandler(ContentHandler):
             configured_max = 2048
         popup_max_tokens = min(max(configured_max, 512), 2048) if configured_max > 0 else 1024
 
+        messages = [
+            {
+                "role": "system",
+                "content": "你是视频理解助手。根据视频内容选择最正确的答案，只返回选项字母，不要解释。"
+            },
+            {"role": "user", "content": prompt}
+        ]
+        downgraded = {'max_tokens': False, 'temperature': False}
+
         try:
-            response = self.analyzer_client.chat.completions.create(
-                model=configured_model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "你是视频理解助手。根据视频内容选择最正确的答案，只返回选项字母，不要解释。"
-                    },
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=configured_temp,
-                max_tokens=popup_max_tokens
-            )
+            while True:
+                try:
+                    response = self.analyzer_client.chat.completions.create(
+                        **_chat_request_kwargs(
+                            configured_model, messages, configured_temp, popup_max_tokens,
+                            getattr(self, '_popup_use_max_completion_tokens', False),
+                            getattr(self, '_popup_omit_temperature', False)))
+                    break
+                except Exception as exc:
+                    text = _ai_error_text(exc)
+                    if not downgraded['max_tokens'] and _rejects_max_tokens_field(text):
+                        downgraded['max_tokens'] = True
+                        self._popup_use_max_completion_tokens = True
+                        print("      [监视器]  接口不支持 max_tokens，改用 max_completion_tokens 重试")
+                        continue
+                    if not downgraded['temperature'] and _rejects_temperature_field(text):
+                        downgraded['temperature'] = True
+                        self._popup_omit_temperature = True
+                        print("      [监视器]  接口不支持自定义 temperature，省略该参数重试")
+                        continue
+                    raise
 
             answer_text = (response.choices[0].message.content or "").strip().upper()
 
@@ -9742,7 +10684,7 @@ class VideoHandler(ContentHandler):
             return self._keyword_match(question, options)
 
         except Exception as e:
-            print(f"      [监视器]  AI分析失败: {str(e)[:50]}，使用关键词匹配")
+            print(f"      [监视器]  AI分析失败: {str(e)[:200]}，使用关键词匹配")
             return self._keyword_match(question, options)
 
     def _build_analysis_prompt(self, question: str, options: List[Dict]) -> str:
@@ -10413,12 +11355,19 @@ def _describe_submit_timeout_state(driver, net_state: Optional[Dict[str, Any]] =
 
 class AISolver:
 
+    # 只有“正文锚点还没渲染出来”才适合换标签页重开；其余锚点错误属于数据问题，重开无用。
+    # 与油猴脚本 runner.ts 的 isRetryableScopeError 语义对齐：只有瞬态的渲染缺失才重试，
+    # '新版任务没有明确的正文锚点' / '没有当前任务锚点' 是确定性错误，重开只会白等约 30 秒。
+    ANCHOR_MISSING_REASONS = (
+        '找不到当前任务正文锚点',
+    )
+
     def __init__(self, driver, config: Config):
         self.driver = driver
         self.config = config
         self.stop_requested = threading.Event()
         self.ai_client = OpenAICompatibleClient(self.config)
-        self.parser = QuestionParser(driver)
+        self.parser = QuestionParser(driver, stop_requested=self.stop_requested)
         self.vocab_store = VocabularyStore()
         self.tts_engine = TTSEngine(
             getattr(config, 'tts_engine', 'auto') or 'auto',
@@ -10448,9 +11397,13 @@ class AISolver:
         self._publish_processed_groups: set = set()
         self._publish_scope: Optional[PublishTaskScope] = None
         self._publish_scope_url: str = ''
+        # 已处理的音视频节点（按锚点去重），支持多轮遍历时只处理新增节点
+        self._publish_played_media_keys: set = set()
+        self._publish_media_failed = False
         self._retry_hint: str = ''
         self._last_question_types: set = set()
         self._last_tab_outcome: str = ''
+        self._last_tab_upload_notes: List[str] = []
         self.accuracy_controller = AccuracyController(
             getattr(config, 'target_accuracy_min', 100.0),
             getattr(config, 'target_accuracy_max', 100.0),
@@ -10494,6 +11447,8 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
+        if outcome == 'needs_upload':
+            return 'needs_upload'
         if outcome == 'skipped_record':
             return 'skipped_record'
         if outcome == 'skipped_no_ai':
@@ -10558,6 +11513,7 @@ class AISolver:
             try:
                 self.driver.switch_to.window(handle)
                 _ = self.driver.current_url
+                UCampusBot._apply_background_keepalive(self.driver)
                 print("  检测到当前标签页已关闭，已自动切换到存活标签页继续")
                 return True
             except Exception:
@@ -10566,7 +11522,8 @@ class AISolver:
 
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
-                              on_task_skipped: Optional[Callable[[Dict], None]] = None):
+                              on_task_skipped: Optional[Callable[[Dict], None]] = None,
+                              on_task_unconfirmed: Optional[Callable[[Dict], None]] = None):
         if not chapter_name:
             chapter_name = "selected_chapter"
 
@@ -10590,6 +11547,8 @@ class AISolver:
         done_count = 0
         skipped_tasks: List[str] = []
         failed_tasks: List[str] = []
+        pending_done: List[Dict] = []
+        upload_tasks: List[Dict] = []
         aborted = False
         consecutive_driver_timeouts = 0
 
@@ -10721,7 +11680,6 @@ class AISolver:
                         failed_tasks.append(task_label)
                         print("  重做未完成，已保留勾选，继续处理剩余任务")
                 else:
-                    done_count += 1
                     tab['status'] = 'done'
                     tab['status_text'] = '已完成'
                     tab['session_score'] = score
@@ -10740,6 +11698,8 @@ class AISolver:
                             on_task_done(tab)
                         except Exception as exc:
                             print(f"  完成回调异常: {str(exc)[:60]}")
+                    # 本地处理完成不等于平台记为完成：批量结束后按叶子进度回读核对。
+                    pending_done.append(tab)
             elif status == 'skipped_no_answer':
                 tab['skip_reason'] = 'no_answer'
                 skipped_tasks.append(task_label)
@@ -10770,6 +11730,23 @@ class AISolver:
             elif status == 'skipped':
                 skipped_tasks.append(task_label)
                 print("  已跳过当前任务，继续处理剩余任务")
+            elif status == 'needs_upload':
+                # 需用户手动上传录音/文件：独立状态，不进入未确认，也不保留本轮勾选。
+                tab['status'] = 'needs_upload'
+                tab['status_text'] = '待上传'
+                tab['skip_reason'] = 'upload'
+                notes = list(getattr(self, '_last_tab_upload_notes', None) or [])
+                if notes:
+                    tab['upload_notes'] = notes
+                upload_tasks.append(tab)
+                print(f"  待上传（助手无法完成，需你手动上传录音/文件）：{task_label}")
+                if notes:
+                    print(f"    其他未完成原因：{'；'.join(notes)}")
+                if on_task_skipped:
+                    try:
+                        on_task_skipped(tab)
+                    except Exception as exc:
+                        print(f"  跳过回调异常: {str(exc)[:60]}")
             elif status == 'stopped':
                 break
             elif status == 'error':
@@ -10779,6 +11756,8 @@ class AISolver:
             if self.stop_requested.wait(0.5):
                 break
 
+        done_count = self._apply_leaf_completion(
+            pending_done, course_home_url, on_task_unconfirmed, failed_tasks)
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -10788,14 +11767,308 @@ class AISolver:
             print("已中断批量处理；剩余勾选保持原样，可直接从这里继续")
         else:
             print(f"全部 {len(selected_tabs)} 个任务处理完毕"
-                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / 未确认 {len(failed_tasks)}）")
+                  f"（完成 {done_count} / 跳过 {len(skipped_tasks)} / "
+                  f"待上传 {len(upload_tasks)} / 未确认 {len(failed_tasks)}）")
         if skipped_tasks:
             print(f"  已跳过 {len(skipped_tasks)} 项: {'；'.join(skipped_tasks[:8])}"
                   f"{' …' if len(skipped_tasks) > 8 else ''}")
+        if upload_tasks:
+            print(f"  需你手动上传：{len(upload_tasks)} 个任务（已取消本轮勾选，上传后可再勾选重跑）")
+            for tab in upload_tasks:
+                unit = tab.get('unit_label') or tab.get('unit_name') or '当前单元'
+                title = tab.get('l1_title') or tab.get('display', '')
+                section = tab.get('section') or tab.get('l2_title') or '课程任务'
+                print(f"    · {unit} / {title} / {section}")
+                notes = tab.get('upload_notes') or []
+                if notes:
+                    print(f"      其他未完成原因：{'；'.join(notes)}")
         if failed_tasks:
             print(f"  未确认完成 {len(failed_tasks)} 项（已保留勾选）: {'；'.join(failed_tasks[:8])}"
                   f"{' …' if len(failed_tasks) > 8 else ''}")
         print(f"{'=' * 60}")
+
+    def _apply_leaf_completion(self, pending_done, course_home_url,
+                               on_task_unconfirmed, failed_tasks):
+        """批量处理结束后按平台行状态/叶子进度核对，避免“只浏览正文”被本地记为完成。"""
+        if not pending_done:
+            return 0
+        if self._should_stop():
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        try:
+            verdicts = self._leaf_verdicts(pending_done, course_home_url)
+        except Exception as exc:
+            print(f"  平台行状态/叶子进度核对异常，全部记为待确认: {str(exc)[:80]}")
+            logger.warning("平台行状态/叶子进度核对异常，全部记为待确认: %s",
+                           exc, exc_info=True)
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'error')
+            return 0
+        if self._should_stop():
+            # 核对过程中用户点了停止：不采信半途读数，一律记为待确认。
+            self._mark_leaves_unverified(
+                pending_done, on_task_unconfirmed, failed_tasks, 'stopped')
+            return 0
+        confirmed = 0
+        excluded_total = 0
+        for verdict in verdicts:
+            tab = verdict['tab']
+            excluded_total += int((tab.get('_leaf_summary') or {}).get('excludedCount') or 0)
+            if verdict.get('confirmed'):
+                confirmed += 1
+                continue
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, 'platform')
+        if excluded_total:
+            print(f"  因不可自动化而未计入必须完成：{excluded_total} 个叶子"
+                  f"（discussion/多媒体上传等，详见各任务叶子明细）")
+        return confirmed
+
+    def _mark_leaf_unconfirmed(self, tab, on_task_unconfirmed, failed_tasks, reason):
+        """统一把待核对任务降级为“待确认”，并保留用户勾选。"""
+        tab['status'] = 'unknown'
+        tab['status_text'] = '待确认'
+        tab['skip_reason'] = 'unverified'
+        tab['unverified_reason'] = reason
+        failed_tasks.append(tab.get('display') or tab.get('l1_title', ''))
+        if reason == 'platform':
+            print(f"  平台未记录本行完成，保留为未确认：{tab.get('l1_title', '')}")
+        elif reason == 'stopped':
+            print(f"  未确认（因停止未核对平台）：{tab.get('l1_title', '')}")
+        else:
+            print(f"  未确认（因异常未核对平台）：{tab.get('l1_title', '')}")
+        if on_task_unconfirmed:
+            try:
+                on_task_unconfirmed(tab)
+            except Exception as exc:
+                print(f"  未确认回调异常: {str(exc)[:60]}")
+
+    def _mark_leaves_unverified(self, tabs, on_task_unconfirmed, failed_tasks, reason):
+        if reason == 'stopped':
+            print(f"  已请求停止，未核对平台行状态/叶子进度："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        else:
+            print(f"  平台行状态/叶子进度核对异常："
+                  f"{len(tabs)} 项全部记为待确认（保留勾选）")
+        for tab in tabs:
+            self._attach_unverified_leaf_summary(tab, reason)
+            self._mark_leaf_unconfirmed(tab, on_task_unconfirmed, failed_tasks, reason)
+
+    def _attach_unverified_leaf_summary(self, tab, reason):
+        leaves = tab.get('_leaf_nodes')
+        basis_text = '因停止未核对' if reason == 'stopped' else '因异常未核对'
+        rows = leaf_detail_rows(leaves or [])
+        excluded = summarize_automatable_completion(leaves or [])['excluded']
+        tab['_leaf_summary'] = self._leaf_summary_payload(
+            rows, excluded, False, 'unverified', basis_text)
+
+    @staticmethod
+    def _leaf_summary_payload(rows, excluded, confirmed, basis, basis_text,
+                              row_status=None):
+        counted = [row for row in rows if row.get('counted')]
+        completed = sum(1 for row in rows if row.get('complete'))
+        return {
+            'leaves': rows,
+            'total': len(rows),
+            'completed': completed,
+            'pending': len(rows) - completed,
+            'complete': bool(rows) and completed == len(rows),
+            'requiredTotal': len(counted),
+            'requiredCompleted': sum(1 for row in counted if row.get('complete')),
+            'excluded': excluded,
+            'excludedCount': len(excluded),
+            'automatableComplete': bool(counted) and all(row.get('complete') for row in counted),
+            'confirmed': bool(confirmed),
+            'basis': basis,
+            'basisText': basis_text,
+            'rowStatus': row_status,
+            'rowStatusText': row_status_text(row_status) if row_status else '',
+        }
+
+    def _leaf_verdicts(self, pending_done, course_home_url):
+        unit_ids = list(dict.fromkeys(
+            tab.get('_unit_id') for tab in pending_done if tab.get('_unit_id')))
+        need_fresh = any(tab.get('_leaf_nodes') for tab in pending_done)
+        fresh = None
+        # 平台行状态才能唯一对上“这一行”，先读；叶子进度只用于补充明细。
+        row_statuses = self._read_row_statuses_from_platform(course_home_url, unit_ids)
+        if row_statuses is None:
+            print("  平台目录行状态未取到，改用叶子进度判定")
+        if need_fresh:
+            fresh = self._read_leaf_progress_from_platform(course_home_url, unit_ids)
+            if fresh is None:
+                print("  平台叶子进度未取到，按扫描时的快照判定")
+        verdicts = []
+        for tab in pending_done:
+            tab.pop('unverified_reason', None)
+            label = tab.get('display') or tab.get('l1_title', '')
+            leaves = tab.get('_leaf_nodes')
+            key = task_key(tab.get('_unit_id'), tab.get('section'), tab.get('l1_title'))
+            progress = fresh.get(key) if fresh is not None else None
+            row_status = row_statuses.get(key) if row_statuses is not None else None
+            if row_status in ('done', 'doing', 'todo'):
+                # 方案 A：平台行级状态优先，即使无叶子映射/叶子为空也以它为准。
+                confirmed = row_status == 'done'
+                rows = leaf_detail_rows(leaves or [], progress)
+                automatable = summarize_automatable_completion(leaves or [], progress)
+                if leaves:
+                    summary = summarize_leaf_completion(leaves, progress)
+                    detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                              f"，未完成 {len(summary['pending'])}")
+                    pending_text = leaf_pending_text(summary['pending'])
+                    if pending_text:
+                        detail += f"（{pending_text}）"
+                    if automatable['excludedCount']:
+                        detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                                   f"（{leaf_excluded_text(automatable['excluded'])}）")
+                    print(f"  叶子进度核对：{label}：{detail}")
+                    if (not confirmed and automatable['complete']
+                            and not summary['complete']):
+                        print(f"  说明：本行仅剩 {automatable['excludedCount']} 个不可自动化叶子"
+                              f"未完成；放宽口径会判完成，但平台仍为"
+                              f"{row_status_text(row_status)}，保持待确认")
+                else:
+                    print(f"  叶子进度核对：{label}：无叶子明细，以平台行状态为准")
+                print(f"  判定：{'完成' if confirmed else '未确认'}"
+                      f"（平台行状态={row_status_text(row_status)}）")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    rows, automatable['excluded'], confirmed, 'platform',
+                    f'平台行状态：{row_status_text(row_status)}', row_status)
+                verdicts.append({'tab': tab, 'confirmed': confirmed})
+                continue
+            if leaves is None:
+                print(f"  叶子进度核对：{label}：无叶子映射，沿用本地完成判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '无叶子映射')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            if not leaves:
+                print(f"  叶子进度核对：{label}：该行无叶子，沿用正文已浏览判定")
+                tab['_leaf_summary'] = self._leaf_summary_payload(
+                    [], [], True, 'no_leaf', '该行无叶子')
+                verdicts.append({'tab': tab, 'confirmed': True})
+                continue
+            note = ''
+            if fresh is not None and progress is None:
+                note = '（平台未返回该行，按扫描快照判定）'
+            elif fresh is None:
+                note = '（按扫描快照判定）'
+            summary = summarize_leaf_completion(leaves, progress)
+            automatable = summarize_automatable_completion(leaves, progress)
+            rows = leaf_detail_rows(leaves, progress)
+            detail = (f"叶子 {summary['total']}，已完成 {summary['completed']}"
+                      f"，未完成 {len(summary['pending'])}")
+            pending_text = leaf_pending_text(summary['pending'])
+            if pending_text:
+                detail += f"（{pending_text}）"
+            if automatable['excludedCount']:
+                detail += (f"，因不可自动化未计入 {automatable['excludedCount']} 个"
+                           f"（{leaf_excluded_text(automatable['excluded'])}）")
+            print(f"  叶子进度核对：{label}：{detail}{note}")
+            # 读不到行状态时退回原有“全部叶子 100”口径，避免放宽造成误判。
+            confirmed = summary['complete']
+            print(f"  判定：{'完成' if confirmed else '未确认'}"
+                  f"（按叶子进度，平台行状态未取到）")
+            tab['_leaf_summary'] = self._leaf_summary_payload(
+                rows, automatable['excluded'], confirmed, 'leaves',
+                '叶子进度（平台行状态未取到）')
+            verdicts.append({'tab': tab, 'confirmed': confirmed})
+        return verdicts
+
+    def _read_leaf_progress_from_platform(self, course_home_url, unit_ids):
+        """读取单元任务树叶子进度，返回 {(单元, 分节路径, 行名): {nodeId: progress}}。"""
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            result = self.driver.execute_async_script(
+                READ_GRADING_JS, resource.group(1), list(unit_ids)) or {}
+        except Exception as exc:
+            print(f"  平台叶子进度读取失败：{str(exc)[:80]}")
+            logger.warning("平台叶子进度读取失败: %s", exc, exc_info=True)
+            return None
+        units = result.get('units') if isinstance(result, dict) else None
+        if not units:
+            failed = result.get('failed') if isinstance(result, dict) else '?'
+            print(f"  平台叶子进度读取失败：接口未返回任务树（失败 {failed} 个单元）")
+            return None
+        index = build_leaf_index(units)
+        fresh = {}
+        for key, leaves in index.items():
+            if leaves is None:
+                continue
+            fresh[key] = {leaf.get('nodeId'): leaf.get('finishProgress') for leaf in leaves}
+        return fresh
+
+    def _read_row_statuses_from_platform(self, course_home_url, unit_ids):
+        """读取目录页平台行级状态，返回 {(单元, 分节路径, 行名): done/doing/todo}。
+
+        方案 A 的最终依据：平台目录行自己的“已完成/进行中/未开始”状态。
+        只切换单元标签读取可见行，不点击任务、不提交。
+        """
+        if not course_home_url or not unit_ids:
+            return None
+        route = urlsplit(course_home_url)
+        resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path or '')
+        if route.hostname != 'ucloud.unipus.cn' or not resource:
+            return None
+        wanted = set(unit_ids)
+        try:
+            if not self._ensure_active_window():
+                return None
+            current = urlsplit(self.driver.current_url or '')
+            if (current.hostname != 'ucloud.unipus.cn'
+                    or (current.path or '').rstrip('/') != route.path.rstrip('/')):
+                self.driver.get(course_home_url)
+                if self.stop_requested.wait(0.8):
+                    return None
+            tabs = WebDriverWait(self.driver, 8).until(
+                EC.presence_of_all_elements_located(
+                    (By.CSS_SELECTOR, '[class*="unitTabScrollContainer"] > *')))
+            from unipus_helper.course_catalog import CourseCatalogMixin
+            collected = {}
+            for tab in tabs:
+                if self._should_stop():
+                    return None
+                tab_id = tab.get_attribute('id') or ''
+                match = re.fullmatch(r'id-(.+)-tab', tab_id)
+                unit_id = match.group(1) if match else ''
+                if unit_id not in wanted:
+                    continue
+                try:
+                    select_course_unit(self.driver, tab, self.stop_requested,
+                                       settle_timeout=2.0)
+                    rows = self.driver.execute_script(
+                        CourseCatalogMixin.READ_TASKS_JS) or []
+                except Exception as exc:
+                    logger.warning("读取单元 %s 行状态失败: %s", unit_id, exc)
+                    continue
+                for row in rows:
+                    name = str(row.get('name') or '').strip()
+                    if not name:
+                        continue
+                    key = task_key(unit_id, str(row.get('section') or '').strip(), name)
+                    collected.setdefault(key, []).append(
+                        CourseCatalogMixin._status_key(row.get('status')))
+        except Exception as exc:
+            print(f"  平台目录行状态读取失败：{str(exc)[:80]}")
+            logger.warning("平台目录行状态读取失败: %s", exc, exc_info=True)
+            return None
+        # 只有唯一匹配到一行时采用平台状态；同名同分节的多行回退到叶子判定。
+        statuses = {key: values[0] for key, values in collected.items()
+                    if len(values) == 1}
+        return statuses or None
 
     def _score_is_abnormal(self, score: float) -> bool:
         types = getattr(self, '_last_question_types', set())
@@ -10833,9 +12106,150 @@ class AISolver:
             return round(float(value), 1)
         return None
 
+    # 任务页标记：只认题面/题组容器、阅读正文容器或实际播放器，
+    # 不能把过渡页里的裸 <audio>/<video> 或正文任意位置出现的标题当成任务页。
+    TASK_PAGE_MARKER_JS = """
+        const name = (arguments[0] || '').trim();
+        if (document.querySelector(
+                '[data-question-id], [data-ipublish-question-group-type]')) {
+            return true;
+        }
+        if (document.querySelector('.editor-content')) {
+            return true;
+        }
+        const players = document.querySelectorAll(
+            '.video-js, .video-box, .question-video-player');
+        if (!players.length) {
+            return false;
+        }
+        if (!name) {
+            return true;
+        }
+        const titles = Array.from(document.querySelectorAll(
+            'h1, h2, h3, h4, [class*="taskTypeName"], '
+            + '[class*="task-title"], [class*="taskTitle"]'));
+        if (titles.some(el => (el.innerText || el.textContent || '').includes(name))) {
+            return true;
+        }
+        return (document.title || '').includes(name);
+    """
+
+    def _task_page_has_marker(self, task_name: str = '') -> bool:
+        try:
+            return bool(self.driver.execute_script(self.TASK_PAGE_MARKER_JS, task_name or ''))
+        except Exception:
+            return False
+
+    def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0,
+                               task_name: str = '') -> bool:
+        """等待任务页真正打开；仅 URL 离开目录可能是登录页/错误页，需有任务或播放器标记。"""
+        home = (course_home_url or '').split('#')[0].rstrip('/')
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                url = (self.driver.current_url or '').split('#')[0].rstrip('/')
+            except Exception:
+                url = ''
+            if url and home and url != home and self._task_page_has_marker(task_name):
+                return True
+            if PublishPlayer.find_frame(self.driver) is not None:
+                return True
+            if self.stop_requested.wait(0.25):
+                return False
+        return False
+
+    @staticmethod
+    def _normalize_task_link_target(driver, element) -> None:
+        """把任务行链接的 target 归一化为 ``_self``，避免点击后新开标签页。
+
+        目录里的任务行可能是 ``<a target="_blank">``：点击后当前目录页不会跳转，
+        既会让“任务页是否打开”的校验误判，也会把新标签页变成无人处理的孤儿页。
+        """
+        anchor = None
+        for by, selector in (
+            (By.XPATH, 'ancestor-or-self::a[@href][1]'),
+            (By.CSS_SELECTOR, 'a[href]'),
+        ):
+            try:
+                anchor = element.find_element(by, selector)
+                break
+            except Exception:
+                anchor = None
+        if anchor is None:
+            return
+        try:
+            target = (anchor.get_attribute('target') or '').strip()
+        except Exception:
+            return
+        if target and target.lower() != '_self':
+            try:
+                driver.execute_script(
+                    "arguments[0].setAttribute('target', '_self');", anchor)
+            except Exception:
+                pass
+
+    def _click_publish_task_by_name(self, tab_name: str, matching_indices: set,
+                                    home_url: str, timeout: float = 3.0,
+                                    name_occurrence: int = 0) -> bool:
+        """在课程目录里点击任务行。
+
+        同名任务在每个 Unit 都会出现，必须按扫描时的分节索引确认目标行；
+        索引对不上就跳过，绝不回退去点其他同名任务（避免误进别的 Unit）。
+        """
+        for _round in range(2):
+            if self._should_stop():
+                return False
+            try:
+                rows = self.driver.find_elements(
+                    By.CSS_SELECTOR,
+                    '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]')
+            except Exception:
+                return False
+            seen_same_name = 0
+            target = None
+            for dom_index, row in enumerate(rows):
+                try:
+                    if not row.is_displayed():
+                        continue
+                    name_elem = row.find_element(
+                        By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
+                    if name_elem.text.strip() != tab_name:
+                        continue
+                except Exception:
+                    continue
+                if seen_same_name != name_occurrence:
+                    seen_same_name += 1
+                    continue
+                target = (dom_index, row, name_elem)
+                break
+            if target is None:
+                if self.stop_requested.wait(0.8):
+                    return False
+                continue
+            dom_index, row, name_elem = target
+            if dom_index not in matching_indices:
+                print("    任务所在章节与扫描结果不一致，跳过")
+                return False
+            clicked = False
+            for element in (name_elem, row):
+                self._normalize_task_link_target(self.driver, element)
+                try:
+                    self.driver.execute_script("arguments[0].click();", element)
+                except Exception:
+                    continue
+                clicked = True
+                if self._wait_task_page_opened(home_url, timeout=timeout,
+                                               task_name=tab_name):
+                    return True
+            # 点击已发出但页面还没打开：交给调用方继续等；调用方等不到会回目录重试一次。
+            return clicked
+        return False
+
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
-                              chapter_name: str, course_home_url: str) -> str:
+                              chapter_name: str, course_home_url: str,
+                              _retry: bool = True) -> str:
         tab_name = tab.get('l1_title', 'unknown')
+        self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
 
         if self._should_stop():
             return 'stopped'
@@ -10887,7 +12301,7 @@ class AISolver:
                         return 'skipped'
                     if self._should_stop():
                         return 'stopped'
-                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested, settle_timeout=0)
+                    select_course_unit(self.driver, unit_tabs[unit_index], self.stop_requested)
                 except Exception as e:
                     if (AISolver._is_window_closed_error(e)
                             or AISolver._is_fatal_driver_error(e)
@@ -10903,32 +12317,19 @@ class AISolver:
                 from unipus_helper.course_catalog import CourseCatalogMixin
                 task_rows = self.driver.execute_script(CourseCatalogMixin.READ_TASKS_JS) or []
                 expected_section = tab.get('_section_title', tab.get('section', ''))
-                matching_indices = {row['index'] for row in task_rows
+                matching_rows = {row['index']: row for row in task_rows
                                     if (row.get('name') or '').strip() == tab_name
                                     and (row.get('section') or '').strip() == expected_section}
-                chapters = self.driver.find_elements(
-                    By.CSS_SELECTOR, '[class*="taskItemInnerLayout"], [class*="nodeItemInnerLayout"]'
-                )
-                name_occurrence = 0
-                for dom_index, ch in enumerate(chapters):
-                    if self._should_stop():
-                        return 'stopped'
-                    try:
-                        if not ch.is_displayed():
-                            continue
-                        name_elem = ch.find_element(
-                            By.CSS_SELECTOR, '[class*="taskTypeName"], [class*="nodeTypeName"]')
-                        if name_elem.text.strip() == tab_name:
-                            if name_occurrence == tab.get('_name_occurrence', 0):
-                                if dom_index not in matching_indices:
-                                    print("    任务所在章节与扫描结果不一致，跳过")
-                                    return 'skipped'
-                                self.driver.execute_script("arguments[0].click();", name_elem)
-                                chapter_clicked = True
-                                break
-                            name_occurrence += 1
-                    except Exception:
-                        continue
+                occurrence = tab.get('_name_occurrence', 0)
+                same_name = [row for row in task_rows if (row.get('name') or '').strip() == tab_name]
+                if 0 <= occurrence < len(same_name):
+                    target = same_name[occurrence]
+                    if (target.get('index') in matching_rows
+                            and str(target.get('status') or '').strip().lower() in ('已锁定', 'locked')):
+                        print("    任务仍未解锁，请先完成前置学习任务")
+                        return 'error'
+                chapter_clicked = self._click_publish_task_by_name(
+                    tab_name, set(matching_rows), course_home_url, name_occurrence=occurrence)
             except Exception as e:
                 print(f"    重新定位章节失败: {_format_webdriver_error(e, self.driver)}")
 
@@ -10937,7 +12338,23 @@ class AISolver:
             if not chapter_clicked:
                 print("  点击章节失败，跳过")
                 return 'skipped'
-            if self.stop_requested.wait(3):
+            if not self._wait_task_page_opened(course_home_url,
+                                               timeout=12.0 if _retry else 8.0,
+                                               task_name=tab_name):
+                if _retry:
+                    print("    任务页未打开，重新定位后重试...")
+                    try:
+                        self.driver.get(course_home_url)
+                    except Exception as exc:
+                        print(f"    返回目录失败：{str(exc)[:80]}")
+                        return 'skipped'
+                    if self.stop_requested.wait(1.0):
+                        return 'stopped'
+                    return self._process_selected_tab(tab, task_idx, total, chapter_name,
+                                                      course_home_url, _retry=False)
+                print("    任务页仍未打开，跳过")
+                return 'skipped'
+            if self.stop_requested.wait(1.0):
                 return 'stopped'
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
@@ -11041,7 +12458,7 @@ class AISolver:
             if not prompt:
                 continue
             prompt += (f"\n本批只包含第 {start + 1}-{end} 空，请按这些空号作答，"
-                       f"格式：{start + 1}.答案 {start + 2}.答案 ...")
+                       f"格式：{start + 1}. 答案 {start + 2}. 答案 ...")
             if used_answers and re.search(r'\b(?:only\s+once|once\s+only)\b', q.directions or '', re.I):
                 prompt += ("\n【已用答案】前面批次已填入：" + "；".join(used_answers) +
                            "。词库里的每个表达只能用一次，本批不得重复使用，"
@@ -11055,7 +12472,7 @@ class AISolver:
                     pending[0:0] = [(start, mid), (mid, end)]
                 else:
                     retry_prompt = (f"【填空】请只回答第 {start + 1}-{end} 空，"
-                                    f"每空一个答案（可以是多词短语），格式：{start + 1}.答案\n"
+                                    f"每空一个答案（可以是多词短语），格式：{start + 1}. 答案\n"
                                     f"{q.text[:1200]}")
                     for item in sub_blanks:
                         retry_prompt += f"\n空{item['index'] + 1}: 提示 {item.get('hint', '') or '无'}；前文 {item.get('context', '')[-80:]}"
@@ -11105,7 +12522,7 @@ class AISolver:
         result: Dict[int, str] = {}
         if not (text or '').strip():
             return result
-        marker = re.compile(r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*[.、:：)）]')
+        marker = re.compile(r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：)）])')
         matches = list(marker.finditer(text))
         for i, match in enumerate(matches):
             end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
@@ -11114,7 +12531,7 @@ class AISolver:
                 result.setdefault(int(match.group(1)), value)
         if not result:
             for line in (text or '').splitlines():
-                cleaned = re.sub(r'^\s*(?:空\s*)?\d{1,2}\s*[.、:：)）]\s*', '', line)
+                cleaned = re.sub(r'^\s*(?:空\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：)）])\s*', '', line)
                 cleaned = cleaned.strip().strip(' .,;，。；')
                 if cleaned:
                     result[len(result) + 1] = cleaned
@@ -11544,7 +12961,7 @@ class AISolver:
             return 0
         prompt = self.prompt_builder.build(questions, directions)
         prompt += ("\n\n【修正要求】上一轮这些题没有填好：答案格式不符合题型或没有写进输入框。"
-                   "请严格按题型作答——选项/匹配题只输出字母（如 1.B），填空题每空一个答案，"
+                   "请严格按题型作答——选项/匹配题只输出字母（如 1. B），填空题每空一个答案，"
                    "文本题给完整段落，不要解释、不要重复题号之外的文字。")
         response = self.ai_client.ask(
             prompt, stop_requested=self.stop_requested,
@@ -11887,7 +13304,8 @@ class AISolver:
             value = (value or '').strip()
             if not value:
                 return ''
-            parts.append(f'{index + 1}.{value}')
+            sep = '. ' if value[0].isdigit() else '.'
+            parts.append(f'{index + 1}{sep}{value}')
         return '\n'.join(parts)
 
     def _answer_api_link_answer(self, values: List[str]) -> str:
@@ -12134,6 +13552,7 @@ class AISolver:
                                      prefetch_signature: str = "",
                                      api_prepared: bool = False) -> bool:
         self._last_tab_outcome = ''
+        self._last_tab_upload_notes = []
         if self._should_stop():
             return False
         direction_part = self._generate_content_hash_from_direction()
@@ -12162,6 +13581,7 @@ class AISolver:
         total_answered = 0
         total_record_skipped = 0
         last_questions_signature = ""
+        ready_retries = 0
 
         while True:
             if self._should_stop():
@@ -12193,6 +13613,15 @@ class AISolver:
             if self.parser.incomplete:
                 print("    本页有交互题未能解析，停止当前任务")
                 return False
+            if (page_num == 1 and not questions and ready_retries < 12
+                    and self.parser.non_answer_containers == 0
+                    and 'course-v2:' in str(self.driver.current_url)):
+                if ready_retries == 0:
+                    print("    正在等待播放器加载题目...")
+                ready_retries += 1
+                if self.stop_requested.wait(0.5):
+                    return False
+                continue
             if self._should_stop():
                 return False
             self._harvest_vocabulary()
@@ -12235,10 +13664,17 @@ class AISolver:
                         special_handled = True
                         if q.q_type == QuestionType.SELF_CHECK:
                             self_check_handled = True
-                        if q.q_type in [QuestionType.VOCABULARY_FLASHCARD, QuestionType.VIDEO]:
+                        if q.q_type == QuestionType.VOCABULARY_FLASHCARD:
                             print(f"    特殊内容处理完成")
                             self.processed_hashes.add(content_hash)
                             return True
+                        if q.q_type == QuestionType.VIDEO:
+                            if not self._find_next_question_button():
+                                print(f"    特殊内容处理完成")
+                                self.processed_hashes.add(content_hash)
+                                return True
+                            print("    视频播放完成，检测到后续题目，继续翻页作答")
+                            break
                         if q.q_type == QuestionType.DISCUSSION_BOARD:
                             print(f"    讨论区已处理")
                             self.processed_hashes.add(content_hash)
@@ -12596,9 +14032,16 @@ class AISolver:
 
     def _process_publish_content(self, task_name: str = '') -> bool:
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
+        self._publish_diag_reset()
+        self._publish_played_media_keys = set()
+        self._publish_media_failed = False
+        self._publish_scope_recoveries = 0
+        self._publish_empty_scope_revealed = False
         self.publish_executor.dismiss_rules_popup()
         if not self._publish_prepare_scope(task_name):
             return False
+        # 阅读器正文加载后「本单元学习规则」弹窗才出现，这里再关一次
+        self.publish_executor.dismiss_rules_popup()
         # 新版播放器：优先请求官方答案接口；仅当本任务需要且已配置 AI 时才读取隔壁原文
         api_ready = self._answer_api_prepare(task_name)
         if getattr(self, '_pending_reading_context', None):
@@ -12618,6 +14061,8 @@ class AISolver:
                 else:
                     self._pending_reading_context = None
 
+        # 阅读器按滚动懒加载；进入任务后先滚一遍，避免锚点在题组/视频渲染前就固定范围
+        self._publish_expand_task_content(max_steps=10, wait=0.2)
         quiz_result = self._publish_process_quiz()
         if quiz_result is not None:
             return quiz_result
@@ -12630,8 +14075,11 @@ class AISolver:
         if reading is None:
             return False
 
+        self._publish_log_task_snapshot(task_name)
+
         handled = 0
         skipped = 0
+        upload_skipped = 0
         record_skipped = 0
         ai_skipped = 0
         rejected = 0
@@ -12646,6 +14094,12 @@ class AISolver:
                 if handled >= 80:
                     print("    已处理 80 个题目组，停止当前任务")
                     break
+                continue
+            if result == 'skipped_upload':
+                upload_skipped += 1
+                # 这类任务助手无法完成，单独标记为“待上传”，不再当作普通未确认。
+                self._last_tab_outcome = 'needs_upload'
+                idle_reveals = 0
                 continue
             if result == 'skipped_record':
                 record_skipped += 1
@@ -12670,6 +14124,15 @@ class AISolver:
                 continue
             break
 
+        # 题组处理会滚动页面，后续视频可能此时才渲染出来；再补播一轮
+        extra_media = self._publish_play_task_media()
+        if extra_media is None:
+            return False
+        if extra_media:
+            self._last_question_types = (
+                set(getattr(self, '_last_question_types', None) or ()) | {QuestionType.VIDEO})
+        videos += extra_media
+
         if handled:
             print(f"    新版播放器共提交 {handled} 个题目组")
         if record_skipped:
@@ -12678,88 +14141,842 @@ class AISolver:
             print(f"    另有 {ai_skipped} 个题目组需 AI 作答但未配置 AI 接口，已跳过")
         if rejected:
             print(f"    另有 {rejected} 个题目组因正确率不足 60% 被平台拒绝提交")
+        if upload_skipped:
+            print(f"    另有 {upload_skipped} 个需手动上传附件的题目组，已跳过")
+            other = []
+            if record_skipped:
+                other.append(f'{record_skipped} 个跟读/录音题目组已按配置跳过')
+            if ai_skipped:
+                other.append(f'{ai_skipped} 个题目组需 AI 作答但未配置 AI 接口')
+            if rejected:
+                other.append(f'{rejected} 个题目组因正确率不足被平台拒绝')
+            if skipped:
+                other.append(f'{skipped} 个题目组题型暂不支持或未渲染')
+            self._last_tab_upload_notes = other
         if skipped:
             print(f"    另有 {skipped} 个题目组题型暂不支持或未渲染，已跳过")
+            self._publish_print_skip_diagnostics()
         self._answer_api_report()
-        if ai_skipped and not skipped and not rejected:
+        if ai_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_no_ai'
             return False
-        if record_skipped and not skipped and not rejected:
+        if record_skipped and not skipped and not upload_skipped and not rejected:
             self._last_tab_outcome = 'skipped_record'
             return False
-        if not handled and not skipped and not rejected and not record_skipped and not ai_skipped:
+        if (not handled and not skipped and not upload_skipped and not rejected
+                and not record_skipped and not ai_skipped):
             if not videos and not reading:
-                print("    当前任务没有可处理的题目或视频，请检查课程目录中的实际进度")
+                print(f"    {self._publish_no_content_reason()}")
+                self._publish_print_skip_diagnostics()
                 return False
             print("    本任务正文已浏览，请以课程目录显示的进度为准")
-        return not self._should_stop() and not skipped and not rejected and not record_skipped and not ai_skipped
+        if getattr(self, "_publish_media_failed", False):
+            print("    有音视频节点未能播放，本任务保留未完成")
+            return False
+        return (not self._should_stop() and not skipped and not upload_skipped
+                and not rejected and not record_skipped and not ai_skipped)
+
+    PUBLISH_READ_NODE_CSS = (
+        '.editor-content [data-lexical-node-type="base-paragraph"], '
+        '.editor-content [data-lexical-node-type="highlight-block"], '
+        '.editor-content [data-lexical-node-type="collapsible-block"], '
+        '.editor-content ul.editor-unordered-list > li, '
+        '.editor-content ol.editor-ordered-list > li, '
+        '.editor-content > ul:not(.editor-unordered-list), '
+        '.editor-content > ol:not(.editor-ordered-list)'
+    )
+    # 静态阅读/讨论区的正文也算“已阅读”，不应因为范围内没有可作答题组而误判为空
+    PUBLISH_READ_SKIP_GROUP_TYPES = frozenset({'rich_text_read_group', 'discussion_group'})
+
+    _PUBLISH_JINGDU_CLOSE_TEXTS = ('关闭精读模式', '退出精读')
+    _PUBLISH_JINGDU_JS = r"""
+        const mode = arguments[0], closeTexts = arguments[1] || [], preOverlays = Number(arguments[2] || 0);
+        const vis = el => {
+            if (!el || !el.isConnected) return false;
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.display !== 'none' &&
+                s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+        };
+        const visibleOverlays = () => [...document.querySelectorAll(
+            '[role="dialog"], .ant-modal-wrap, .ant-drawer-open, .ipublish-modal'
+        )].filter(vis);
+        const findCloseText = () => ['button, [role="button"]', 'a, span, div'].reduce((hit, sel) => hit ||
+            [...document.querySelectorAll(sel)].find(el => vis(el) && closeTexts.includes((el.innerText || '').trim())), null);
+        if (mode === 'count_overlays') return visibleOverlays().length;
+        if (mode === 'find_text') return findCloseText();
+        if (mode === 'find_fallback') {
+            const explicit = [...document.querySelectorAll('button, [role="button"], a, span, div')].find(el => {
+                if (!vis(el)) return false;
+                const lbl = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '');
+                return lbl.includes('关闭精读') || lbl.includes('退出精读');
+            });
+            if (explicit) return explicit;
+            const closeSel = 'button.ant-modal-close, button.ant-drawer-close, [aria-label="Close"], [aria-label="关闭"], [title="关闭"]';
+            const overlays = visibleOverlays();
+            for (let i = overlays.length - 1; i >= preOverlays; i--) {
+                const btn = [...overlays[i].querySelectorAll(closeSel)].find(vis);
+                if (btn) return btn;
+            }
+            return null;
+        }
+        if (findCloseText() || visibleOverlays().length > preOverlays) return false;
+        return [...document.querySelectorAll('[data-ipublish-question-group-type="rich_text_read_group"]')].some(g => {
+            const byAttr = g.querySelector('[data-marker-progress-node="jingdukewen"]');
+            const btn = (byAttr && vis(byAttr) && !closeTexts.some(t => (byAttr.innerText || '').includes(t)))
+                ? byAttr
+                : ['button, [role="button"]', 'div, span'].reduce((hit, sel) => hit ||
+                    [...g.querySelectorAll(sel)].find(el => vis(el) && (el.innerText || '').trim() === '打开精读模式'), null);
+            if (!btn) return false;
+            const r = btn.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
+            const topEl = document.elementFromPoint(cx, cy);
+            return !!topEl && (topEl === btn || btn.contains(topEl) || topEl.contains(btn));
+        });
+    """
+
+    def _publish_jingdu_js(self, mode: str, pre_overlays: int = 0):
+        try:
+            return self.driver.execute_script(
+                self._PUBLISH_JINGDU_JS, mode, list(self._PUBLISH_JINGDU_CLOSE_TEXTS), pre_overlays,
+            )
+        except Exception as exc:
+            print(f"    [Warning] 精读模式脚本执行失败({mode}): {str(exc)[:80]}")
+            return None
+
+    def _publish_close_jingdu_mode(self, pre_overlays: int) -> Optional[bool]:
+        """关闭精读模式并校验遮罩已消失或原按钮已恢复，收到停止信号返回 None。"""
+        primary_clicked = False
+        for mode in ('find_text', 'find_fallback'):
+            btn = self._publish_jingdu_js(mode, pre_overlays)
+            if btn is not None and WebDriverHelper.safe_click(self.driver, btn):
+                primary_clicked = primary_clicked or (mode == 'find_text')
+                if self.stop_requested.wait(0.5):
+                    return None
+            elif mode == 'find_fallback':
+                if not primary_clicked:
+                    return False
+                if self.stop_requested.wait(0.5):
+                    return None
+            if bool(self._publish_jingdu_js('verify', pre_overlays)):
+                return True
+        return False
+
+    def _publish_complete_jingdu_mode(self) -> Optional[int]:
+        """在 Reading in detail（rich_text_read_group）内点击「打开精读模式」完成精读课文节点；停止或关闭遮罩失败返回 None。"""
+        try:
+            groups = self.driver.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type="rich_text_read_group"]')
+        except Exception as exc:
+            print(f"    [Warning] 查找精读阅读组失败: {str(exc)[:80]}")
+            return 0
+        completed = 0
+        for state in self._publish_scoped_groups([{'element': g} for g in (groups or [])]):
+            if self._should_stop():
+                return None
+            grp = state['element']
+            try:
+                if grp.get_attribute('data-ipublish-question-group-type') != 'rich_text_read_group':
+                    continue
+                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', grp)
+            except Exception as exc:
+                print(f"    [Warning] 定位精读阅读组失败: {str(exc)[:80]}")
+                continue
+            btn = None
+            for attempt in range(4):
+                try:
+                    btn = self.driver.execute_script(
+                        'const grp = arguments[0];'
+                        'return grp.querySelector(\'[data-marker-progress-node="jingdukewen"]\')'
+                        ' || [\'button, [role="button"]\', \'div, span\'].reduce((hit, sel) => hit || '
+                        '[...grp.querySelectorAll(sel)].find(x => (x.innerText || "").trim() === "打开精读模式"), null);',
+                        grp,
+                    )
+                except Exception as exc:
+                    print(f"    [Warning] 查找「打开精读模式」按钮失败: {str(exc)[:80]}")
+                    btn = None
+                if btn is not None:
+                    break
+                if attempt < 3 and self.stop_requested.wait(0.4):
+                    return None
+            if btn is None:
+                continue
+            count = self._publish_jingdu_js('count_overlays', 0)
+            pre_overlays = int(count) if isinstance(count, (int, float)) else 0
+            if not WebDriverHelper.safe_click(self.driver, btn):
+                continue
+            if self.stop_requested.wait(2.5):
+                return None
+            closed = self._publish_close_jingdu_mode(pre_overlays)
+            if closed is None:
+                return None
+            if not closed:
+                print("    [Warning] 已点击「打开精读模式」，但未能确认精读遮罩已关闭，中止当前任务以避免误操作")
+                return None
+            print("    已点击「打开精读模式」完成精读课文")
+            completed += 1
+        return completed
 
     def _publish_read_task(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            nodes = self.driver.find_elements(
-                By.CSS_SELECTOR, '.editor-content > [data-lexical-node-type="base-paragraph"], '
-                                 '.editor-content > [data-lexical-node-type="highlight-block"]')
+            jingdu_done = self._publish_complete_jingdu_mode()
+            if jingdu_done is None or self._should_stop():
+                return None
+            try:
+                nodes = self.driver.find_elements(By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+            except Exception:
+                nodes = []
+            if not nodes:
+                # 长正文/列表可能还没渲染，滚动一次再取
+                self._publish_expand_task_content(max_steps=6, wait=0.2)
+                try:
+                    nodes = self.driver.find_elements(
+                        By.CSS_SELECTOR, self.PUBLISH_READ_NODE_CSS)
+                except Exception:
+                    nodes = []
+            if not nodes:
+                return jingdu_done
             scoped = self._publish_scoped_groups([{'element': node} for node in nodes])
             count = 0
             for state in scoped:
                 node = state['element']
-                if not (node.get_attribute('textContent') or '').strip():
+                if len((node.get_attribute('textContent') or '').strip()) < 2:
                     continue
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', node):
+                try:
+                    group_type = self.driver.execute_script("""
+                        const group = arguments[0].closest(
+                            '[data-ipublish-question-group-type]');
+                        return group ? (group.getAttribute(
+                            'data-ipublish-question-group-type') || '') : '';
+                    """, node) or ''
+                except Exception:
+                    group_type = ''
+                if group_type and group_type not in self.PUBLISH_READ_SKIP_GROUP_TYPES:
                     continue
-                self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', node)
+                try:
+                    self.driver.execute_script(
+                        'arguments[0].scrollIntoView({block:"center"});', node)
+                except Exception:
+                    pass
                 if self.stop_requested.wait(3):
                     return None
                 count += 1
-            return count
+            return jingdu_done + count
 
-    def _publish_play_task_media(self):
+    # 只按词汇容器/发音控件识别短音频，不能仅凭时长判断，否则普通短听力会被误跳过
+    PUBLISH_VOCAB_CONTEXT_HINTS = (
+        'vocabulary', 'vocab', 'pronounc', 'phonetic', 'word-audio', 'word_audio',
+        'audio-icon', 'speaker',
+    )
+    # 懒加载场景下多轮遍历，直到没有新的音视频节点
+    PUBLISH_MEDIA_MAX_PASSES = 3
+    _SUBTITLE_SAFE_HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$')
+    _VTT_TIMING_RE = re.compile(r'^(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}(?:\s|$)')
+    _EN_LANG_RE = re.compile(r'^(?:en|eng|english)(?:[-_][a-z0-9]+)*$', re.I)
+    _EN_LABEL_RE = re.compile(r'(?:^|[^a-z])(?:en|eng|english)(?:[^a-z]|$)|英文|英语', re.I)
+    _ZH_OR_BILINGUAL_RE = re.compile(r'(?:^|[^a-z])(?:zh|cn|chs|cht|chinese|bilingual)(?:[^a-z]|$)|中文|汉语|简体|繁体|中英|英中|双语', re.I)
+    _VOCAB_SECTION_RE = re.compile(r'vocabulary|glossary|words?\s*(?:and|&)\s*expressions?|new\s+words?|word\s*list|词汇|生词', re.I)
+    _LISTENING_SECTION_RE = re.compile(r'listening|audio|dictation|speaking|read\s+aloud|shadowing|听力|跟读|听写', re.I)
+
+    def _is_inline_glossary_audio_wrapper(self, wrapper, *, scope_title: str = '') -> bool:
+        try:
+            if (str(wrapper.get_attribute('data-lexical-node-type') or '').strip().lower() != 'insert-audio'
+                    or str(getattr(wrapper, 'tag_name', '') or '').strip().lower() != 'span'):
+                return False
+        except Exception:
+            return False
+        info = {}
+        try:
+            raw = self.driver.execute_script("""
+                const el = arguments[0];
+                if (!el || typeof el.closest !== 'function') return null;
+                const col = el.closest('[data-lexical-node-type="collapsible-block"], [data-lexical-node-type="collapsible-content"], details');
+                const blk = col && (col.closest('[data-lexical-node-type="collapsible-block"], details') || col.parentElement);
+                const head = blk && blk.querySelector('[data-lexical-node-type="collapsible-head"], summary');
+                let sec = '';
+                for (let c = el.closest('[data-lexical-node-type="base-paragraph"], [data-lexical-node-type="collapsible-block"], li, tr, div') || el; c && !sec; c = c.parentElement)
+                    for (let p = c.previousElementSibling; p; p = p.previousElementSibling)
+                        if (p.matches && p.matches('h1,h2,h3,h4,h5,h6,[data-lexical-node-type="heading"]')) { sec = (p.innerText || p.textContent || '').trim(); break; }
+                return {
+                    in_question_group: !!el.closest('[data-ipublish-question-group-type]'),
+                    media_inline: String(el.getAttribute('data-media-inline') || '').trim().toLowerCase() === 'true',
+                    in_vocab_container: !!el.closest('[class*="vocab" i], [class*="glossary" i], [class*="word-list" i], [class*="wordlist" i]'),
+                    in_collapsible: !!col,
+                    heading: (sec + ' ' + ((head && (head.innerText || head.textContent)) || '')).trim(),
+                };
+            """, wrapper)
+            if isinstance(raw, dict):
+                info = raw
+        except Exception:
+            pass
+        if info.get('in_question_group'):
+            return False
+        heading = str(info.get('heading') or '')
+        if info.get('in_vocab_container'):
+            return True
+        for title in (heading, scope_title):
+            if title and self._VOCAB_SECTION_RE.search(title) and not self._LISTENING_SECTION_RE.search(title):
+                return True
+        if not info.get('in_collapsible') or self._LISTENING_SECTION_RE.search(f"{scope_title} {heading}"):
+            return False
+        if 'media_inline' in info:
+            return bool(info['media_inline'])
+        try:
+            raw_inline = wrapper.get_attribute('data-media-inline')
+            return isinstance(raw_inline, str) and raw_inline.strip().lower() == 'true'
+        except Exception:
+            return False
+
+    @classmethod
+    def _parse_vtt_subtitles(cls, raw_vtt: str) -> str:
+        """从 WebVTT 字幕原文提取干净的纯文本台词，仅收集时间轴后的 cue 正文并解码 HTML 实体。"""
+        if not raw_vtt or not isinstance(raw_vtt, str):
+            return ''
+        lines, state = [], 'idle'
+        for raw_line in raw_vtt.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+            stripped = raw_line.strip()
+            if not stripped:
+                state = 'idle'
+                continue
+            if state == 'skip_block':
+                continue
+            if state == 'idle':
+                upper = stripped.upper()
+                if upper.startswith(('NOTE', 'STYLE', 'REGION')):
+                    state = 'skip_block'
+                elif not upper.startswith('WEBVTT') and cls._VTT_TIMING_RE.match(stripped):
+                    state = 'cue'
+                continue
+            if cls._VTT_TIMING_RE.match(stripped):
+                continue
+            cleaned = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', '', stripped))).strip()
+            if cleaned and (not lines or lines[-1] != cleaned):
+                lines.append(cleaned)
+        return ' '.join(lines).strip()
+
+    @classmethod
+    def _subtitle_host(cls, url: str) -> str:
+        """提取公开 HTTP(S) URL 的规范化主机名；拒绝凭据、空白/控制字符、IP 与本机/内网主机。"""
+        cleaned = url.strip() if isinstance(url, str) else ''
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            return ''
+        try:
+            parsed = urlsplit(cleaned)
+            port = parsed.port
+        except Exception:
+            return ''
+        if ((parsed.scheme or '').lower() not in ('http', 'https') or '@' in (parsed.netloc or '')
+                or parsed.username is not None or parsed.password is not None
+                or not parsed.hostname or (port is not None and not (1 <= port <= 65535))):
+            return ''
+        try:
+            ipaddress.ip_address(parsed.hostname)
+            return ''
+        except ValueError:
+            pass
+        try:
+            host = parsed.hostname.encode('idna').decode('ascii').rstrip('.').lower()
+        except UnicodeError:
+            return ''
+        if (not cls._SUBTITLE_SAFE_HOST_RE.fullmatch(host) or host.rsplit('.', 1)[-1].isdigit()
+                or host == 'localhost' or host.endswith(('.localhost', '.local', '.internal', '.lan', '.home.arpa'))):
+            return ''
+        return host
+
+    @classmethod
+    def _is_trusted_subtitle_url(cls, url: str, reference_urls=()) -> bool:
+        """校验字幕 URL 属于 *.unipus.cn 或与当前页/视频 URL 同主机（防 SSRF）。"""
+        host = cls._subtitle_host(url)
+        if not host:
+            return False
+        if host == 'unipus.cn' or host.endswith('.unipus.cn'):
+            return True
+        return any(host == ref for ref in (cls._subtitle_host(u) for u in reference_urls) if ref)
+
+    @classmethod
+    def _subtitle_track_priority(cls, item: Dict[str, Any]) -> int:
+        """字幕语轨优先级：0=纯英文，1=中英双语，2=未标注，3=其他语言（如纯中文）。"""
+        langs = [v.strip() for k in ('lang', 'language', 'srclang', 'srcLang', 'langCode', 'code')
+                 for v in (item.get(k),) if isinstance(v, str) and v.strip()]
+        labels = [v.strip() for k in ('name', 'label', 'title', 'text')
+                  for v in (item.get(k),) if isinstance(v, str) and v.strip()]
+        combined = ' '.join(langs + labels)
+        if not combined:
+            return 2
+        has_zh_bi = bool(cls._ZH_OR_BILINGUAL_RE.search(combined))
+        has_en = any(cls._EN_LANG_RE.fullmatch(v) for v in langs) or bool(cls._EN_LABEL_RE.search(combined))
+        if has_en and not has_zh_bi:
+            return 0
+        if has_en or any(t in combined.lower() for t in ('中英', '英中', '双语', 'bilingual')):
+            return 1
+        return 2 if (not langs and not has_zh_bi) else 3
+
+    def _fetch_publish_subtitle_text(self, url: str, reference_urls=()) -> Tuple[str, str]:
+        """优先通过页面内 fetch 拉取字幕（沿用浏览器 Cookie/代理），失败时回退 urllib。"""
+        in_page_err = ''
+        driver = getattr(self, 'driver', None)
+        if driver is not None and hasattr(driver, 'execute_async_script'):
+            try:
+                res = driver.execute_async_script("""
+                    const [url, maxChars, done] = [arguments[0], arguments[1], arguments[arguments.length - 1]];
+                    let settled = false;
+                    const finish = p => { if (!settled) { settled = true; clearTimeout(t); done(p); } };
+                    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+                    const t = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (_) {} finish({ok: false, error: 'timeout'}); }, 10000);
+                    const req = c => fetch(url, {credentials: c, signal: ctrl ? ctrl.signal : undefined});
+                    (async () => {
+                        try {
+                            let r = await req('same-origin');
+                            if (r.status === 401 || r.status === 403) {
+                                try { const r2 = await req('include'); if (r2 && r2.ok) r = r2; } catch (_) {}
+                            }
+                            if (!r.ok) return finish({ok: false, error: 'HTTP ' + r.status});
+                            finish({ok: true, text: String(await r.text() || '').slice(0, maxChars), url: r.url || ''});
+                        } catch (e) { finish({ok: false, error: String((e && e.message) || e || 'fetch failed')}); }
+                    })();
+                """, url, 512 * 1024)
+                if isinstance(res, dict):
+                    if res.get('ok') and isinstance(res.get('text'), str):
+                        final_url = res.get('url')
+                        if isinstance(final_url, str) and final_url and not self._is_trusted_subtitle_url(final_url, reference_urls):
+                            return '', '重定向至非白名单主机'
+                        return res['text'], ''
+                    in_page_err = str(res.get('error') or 'fetch failed')[:80]
+            except Exception as exc:
+                in_page_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                final_url = resp.geturl() if hasattr(resp, 'geturl') else ''
+                if isinstance(final_url, str) and final_url and not self._is_trusted_subtitle_url(final_url, reference_urls):
+                    return '', '重定向至非白名单主机'
+                return resp.read(512 * 1024).decode('utf-8-sig', errors='replace'), ''
+        except Exception as exc:
+            urllib_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            return '', f"page={in_page_err}; urllib={urllib_err}" if in_page_err else urllib_err
+
+    def _fetch_publish_subtitle_transcript(self, wrapper) -> str:
+        """从 ipublish insert-video 的 data-subtitle-array 属性抓取官方 .vtt 字幕。"""
+        try:
+            raw_attr = wrapper.get_attribute('data-subtitle-array') or ''
+            items = json.loads(raw_attr) if isinstance(raw_attr, str) and raw_attr else []
+        except Exception:
+            return ''
+        if not isinstance(items, list):
+            return ''
+        ref_urls = []
+        for fn in (lambda: wrapper.get_attribute('data-video-url'),
+                   lambda: getattr(getattr(self, '_publish_scope', None), 'document_url', None),
+                   lambda: getattr(getattr(self, 'driver', None), 'current_url', None)):
+            try:
+                val = fn()
+                if isinstance(val, str) and val.strip():
+                    ref_urls.append(val.strip())
+            except Exception:
+                pass
+        for item in sorted((i for i in items if isinstance(i, dict)), key=self._subtitle_track_priority):
+            url = str(item.get('fileUrl') or item.get('url') or '').strip()
+            if not url:
+                continue
+            if not self._is_trusted_subtitle_url(url, ref_urls):
+                try:
+                    bad_host = (urlsplit(url).hostname or '')[:80]
+                except Exception:
+                    bad_host = ''
+                print(f"    跳过非白名单字幕地址: {bad_host or '<invalid>'}")
+                continue
+            text, err = self._fetch_publish_subtitle_text(url, ref_urls)
+            if err:
+                print(f"    官方字幕获取失败（{self._subtitle_host(url) or '<host>'}）: {err}")
+                continue
+            parsed = self._parse_vtt_subtitles(text)
+            if len(parsed) >= 20:
+                return parsed
+        return ''
+
+    def _ingest_publish_media_transcript(self, wrapper, media_el, *, is_video: bool) -> bool:
+        """优先读取官方 VTT 字幕，失败时回退到音视频转写，并将文稿注入 AI 上下文。"""
+        transcript = self._fetch_publish_subtitle_transcript(wrapper) if is_video else ''
+        if self._should_stop():
+            return False
+        source = '官方字幕'
+        if not transcript:
+            vh = getattr(self, 'video_handler', None)
+            transcriber = getattr(vh, 'transcriber', None) if vh is not None else None
+            if not self._ai_available() or transcriber is None or not hasattr(transcriber, 'transcribe'):
+                return False
+            try:
+                url = (wrapper.get_attribute('data-video-url') if is_video
+                       else (media_el.get_attribute('src') if media_el is not None else '')) or ''
+            except Exception:
+                url = ''
+            if urlsplit(url).scheme not in ('http', 'https'):
+                return False
+            try:
+                transcript = transcriber.transcribe(url.split('#')[0], language='en') or ''
+                source = '语音转写'
+            except Exception as exc:
+                print(f"    音视频语音转写失败: {type(exc).__name__}: {str(exc)[:80]}")
+                transcript = ''
+        if not (transcript or '').strip() or self._should_stop():
+            return False
+        adder = self.ai_client.add_video_transcript_if_new if is_video else self.ai_client.add_audio_transcript_if_new
+        if adder(transcript):
+            print(f"    已提取任务音视频文稿（{source}，{len(transcript)} 字符）")
+        return True
+
+    def _publish_media_anchor(self, wrapper) -> str:
+        for attr in ('data-lexical-node-anchor', 'id'):
+            try:
+                value = (wrapper.get_attribute(attr) or '').strip()
+            except Exception:
+                value = ''
+            if value:
+                return value
+        return ''
+
+    def _publish_mark_media_seen(self, key: str, wrapper=None) -> None:
+        if key:
+            seen = getattr(self, '_publish_played_media_keys', None)
+            if seen is None:
+                seen = set()
+                self._publish_played_media_keys = seen
+            seen.add(key)
+        if wrapper is not None:
+            try:
+                self.driver.execute_script(
+                    'arguments[0].setAttribute("data-uc-media-played","1");', wrapper)
+            except Exception:
+                pass
+
+    def _publish_media_is_vocab_audio(self, wrapper) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const el = arguments[0];
+                if (!el) return false;
+                const hints = arguments[1];
+                for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+                    const raw = ((p.className && String(p.className)) || '') + ' ' +
+                        (p.id || '') + ' ' + (p.getAttribute('data-lexical-node-type') || '');
+                    const low = raw.toLowerCase();
+                    if (hints.some(h => low.includes(h))) return true;
+                }
+                return false;
+            """, wrapper, list(self.PUBLISH_VOCAB_CONTEXT_HINTS)))
+        except Exception:
+            return False
+
+    def _publish_try_play(self, media) -> str:
+        return str(self.driver.execute_async_script(
+            'const v=arguments[0], done=arguments[arguments.length-1];'
+            'try{v.muted=true;'
+            'if(!v.playbackRate||v.playbackRate<2)v.playbackRate=2;'
+            'if(v.readyState===0&&typeof v.load==="function")v.load();}catch(e){}'
+            'v.play().then(function(){done("ok");})'
+            '.catch(function(e){done("rejected:"+((e&&e.name)||"unknown"));});',
+            media) or '')
+
+    def _publish_click_media_play(self, wrapper, media) -> None:
+        # 被自动播放策略拒绝时，模拟一次用户点击再重新播放（先静音）
+        try:
+            self.driver.execute_script('arguments[0].click();', wrapper)
+        except Exception:
+            pass
+        try:
+            self.driver.execute_script(
+                'arguments[0].muted=true; arguments[0].play();', media)
+        except Exception:
+            pass
+
+    def _publish_expand_task_content(self, max_steps: int = 12,
+                                     wait: float = 0.25) -> bool:
+        """在任务范围内逐步滚动，触发阅读器的懒加载（题组/视频/长正文）。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return False
+                anchor = (getattr(self._publish_scope, 'start_anchor', '')
+                          if getattr(self, '_publish_scope', None) else '')
+                moved = self.driver.execute_script("""
+                    const anchor = arguments[0];
+                    const find = id => document.getElementById(id) ||
+                        [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                            .find(el => el.dataset.lexicalNodeAnchor === id);
+                    let start = anchor ? find(anchor) : null;
+                    if (!start) start = document.querySelector('.editor-content');
+                    if (!start) return 0;
+                    let box = null;
+                    for (let p = start; p; p = p.parentElement) {
+                        if (p.scrollHeight > p.clientHeight + 20) {
+                            const style = getComputedStyle(p);
+                            if (/auto|scroll/.test(style.overflowY)) { box = p; break; }
+                        }
+                    }
+                    box = box || document.scrollingElement || document.documentElement;
+                    window.__ucExpand = {box: box, origin: box.scrollTop || 0};
+                    return 1;
+                """, anchor)
+                if not moved:
+                    return False
+                for _ in range(max(1, max_steps)):
+                    if self._should_stop():
+                        return True
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (!state) return;
+                        const box = state.box;
+                        box.scrollTop = (box.scrollTop || 0) +
+                            Math.max(box.clientHeight * 0.85, 500);
+                    """)
+                    if self.stop_requested.wait(max(0.05, wait)):
+                        return True
+                try:
+                    self.driver.execute_script("""
+                        const state = window.__ucExpand;
+                        if (state) state.box.scrollTop = state.origin || 0;
+                        delete window.__ucExpand;
+                    """)
+                except Exception:
+                    pass
+                return True
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            return False
+
+    def _publish_play_one_media(self, wrapper, key: str, index: int, total: int,
+                                *, need_transcript: bool = False) -> int:
+        """播放单个音视频节点；返回 1 表示成功，0 表示跳过/失败。"""
+        media = None
+        result = ''
+        tag = ('audio' if (wrapper.get_attribute('data-lexical-node-type') or '')
+               == 'insert-audio' else 'video')
+        label = '音频' if tag == 'audio' else '视频'
+        try:
+            declared_ms = float((wrapper.get_attribute('data-media-duration') or '0') or 0)
+        except Exception:
+            declared_ms = 0.0
+        try:
+            self.driver.execute_script(
+                'arguments[0].scrollIntoView({block:"center"});', wrapper)
+            if need_transcript and tag == 'video':
+                self._ingest_publish_media_transcript(wrapper, None, is_video=True)
+            if not wrapper.find_elements(By.TAG_NAME, tag):
+                # 部分新版视频容器为懒挂载封面，点击封面/播放触发器后才生成 <video>
+                try:
+                    self.driver.execute_script(
+                        "const w = arguments[0];"
+                        "(w.querySelector('button, [class*=\"play\"], [class*=\"Play\"], img, [class*=\"playerContainer\"]') || w).click();",
+                        wrapper,
+                    )
+                except Exception:
+                    pass
+            try:
+                media = WebDriverWait(self.driver, 8).until(
+                    lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
+            except TimeoutException:
+                # 有些视频节点只渲染封面图，点击后才在弹层里生成 <video>
+                try:
+                    self.driver.execute_script('arguments[0].click();', wrapper)
+                except Exception:
+                    pass
+                try:
+                    media = WebDriverWait(self.driver, 5).until(
+                        lambda d: (wrapper.find_elements(By.TAG_NAME, tag)
+                                   or d.find_elements(By.TAG_NAME, tag)) or False)[0]
+                except TimeoutException:
+                    print(f'    [{label}] 第 {index}/{total} 个：页面内未找到 <{tag}>，'
+                          f'本轮跳过（可能仍在加载）')
+                    return 0
+            if tag == 'video':
+                try:
+                    self.driver.execute_script(
+                        'const v=arguments[0];'
+                        'if(v.readyState===0&&typeof v.load==="function"){try{v.load();}catch(_){}}',
+                        media)
+                except Exception:
+                    pass
+            try:
+                duration = float(WebDriverWait(self.driver, 10).until(
+                    lambda d: d.execute_script(
+                        'return Number.isFinite(arguments[0].duration) && '
+                        'arguments[0].duration || 0', media)) or 0)
+            except TimeoutException:
+                duration = 0.0
+            if duration <= 0 and declared_ms > 0:
+                duration = declared_ms / 1000.0
+            vocab_audio = tag == 'audio' and self._publish_media_is_vocab_audio(wrapper)
+            if vocab_audio:
+                self._publish_mark_media_seen(key, wrapper)
+                print(f'    [音频] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：'
+                      f'跳过（词汇容器内的发音控件）')
+                return 0
+            if need_transcript and tag == 'audio':
+                self._ingest_publish_media_transcript(wrapper, media, is_video=False)
+            play_state = self._publish_try_play(media)
+            if play_state.startswith('rejected'):
+                print(f'    [{label}] 第 {index}/{total} 个：自动播放被拒绝（{play_state}），重试')
+                if self.stop_requested.wait(0.8):
+                    return 0
+                self._publish_click_media_play(wrapper, media)
+                play_state = self._publish_try_play(media)
+                if play_state.startswith('rejected'):
+                    self._publish_click_media_play(wrapper, media)
+                    if self.stop_requested.wait(0.6):
+                        return 0
+                    play_state = self._publish_try_play(media)
+            deadline = time.monotonic() + (duration if duration > 0 else 60) + 90
+            last_time = -1.0
+            last_move = time.monotonic()
+            stalled = 0
+            while not self._should_stop() and time.monotonic() < deadline:
+                progress = self.driver.execute_script("""
+                    const v = arguments[0];
+                    const vis = el => {
+                        const s = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                        if (s && (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0')) return false;
+                        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        return !!(r && r.width > 0 && r.height > 0);
+                    };
+                    const hasPopup = [...document.querySelectorAll(
+                        '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="question-modal" i], [class*="video-question" i], [class*="popup-question" i], [class*="quiz-modal" i]'
+                    )].some(el => !el.classList.contains('ant-modal-mask') && vis(el));
+                    return {ended: !!v.ended, error: !!v.error,
+                            code: (v.error && v.error.code) || 0, t: Number(v.currentTime || 0),
+                            paused: !!v.paused, ready: v.readyState, hasPopup};
+                """, media)
+                if not isinstance(progress, dict):
+                    if self.stop_requested.wait(0.5):
+                        return 0
+                    continue
+                if progress.get('ended'):
+                    # 接近终点不算结束：必须由 ended 或后续平台完成状态确认
+                    result = '播放完成'
+                    break
+                if progress.get('error'):
+                    print(f'    [{label}] 第 {index}/{total} 个：解码失败'
+                          f'（错误码 {progress.get("code", 0)}）')
+                    self._publish_media_failed = True
+                    self._publish_mark_media_seen(key, wrapper)
+                    return 0
+                current_time = float(progress.get('t') or progress.get('currentTime') or 0)
+                if progress.get('hasPopup'):
+                    # 视频弹窗题显示期间不强制恢复播放，也不计入无进度停滞
+                    last_move = time.monotonic()
+                elif current_time > last_time + 0.2:
+                    last_time = current_time
+                    last_move = time.monotonic()
+                elif time.monotonic() - last_move > 8.0:
+                    stalled += 1
+                    if stalled <= 3:
+                        print(f'    [{label}] 第 {index}/{total} 个：无进度'
+                              f'（paused={progress.get("paused")}，ready={progress.get("ready")}），'
+                              f'尝试恢复（第 {stalled} 次）')
+                        self._publish_click_media_play(wrapper, media)
+                        last_move = time.monotonic()
+                    else:
+                        break
+                if self.stop_requested.wait(0.5):
+                    return 0
+            if not result:
+                result = '未播放完成'
+                self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            print(f'    [{label}] 第 {index}/{total} 个（时长 {int(round(duration))} 秒）：{result}')
+            return 1 if result == '播放完成' else 0
+        except Exception as exc:
+            if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                raise
+            detail = ' '.join(str(exc).split()) or f'未找到 {tag} 元素或读取时长超时'
+            print(f'    [{label}] 第 {index}/{total} 个：播放失败'
+                  f'（{type(exc).__name__}） {detail[:100]}')
+            self._publish_media_failed = True
+            self._publish_mark_media_seen(key, wrapper)
+            return 0
+        finally:
+            try:
+                if media is not None and result != '播放完成':
+                    self.driver.execute_script('arguments[0].pause()', media)
+            except Exception:
+                pass
+
+    def _publish_play_task_media(self, reset_failed: bool = False):
+        # 视频页的「单元学习规则」弹窗常在正文渲染后才出现，会挡住页面；
+        # 进入播放前连续尝试关闭，避免用户看到页面一直停在弹窗上。
+        for _ in range(3):
+            if self.publish_executor.dismiss_rules_popup():
+                break
+            if self.stop_requested.wait(0.4):
+                return None
+        if reset_failed:
+            self._publish_media_failed = False
+        played_keys = getattr(self, '_publish_played_media_keys', None)
+        if played_keys is None:
+            played_keys = set()
+            self._publish_played_media_keys = played_keys
+        scope_title = str(getattr(getattr(self, '_publish_scope', None), 'title', '') or '').strip()
+        need_transcript = False
+        played = 0
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return None
-            wrappers = self.driver.find_elements(By.CSS_SELECTOR,
-                '[data-lexical-node-type="insert-video"], [data-lexical-node-type="insert-audio"]')
-            scoped = self._publish_scoped_groups([{'element': wrapper} for wrapper in wrappers])
-            played = 0
-            for state in scoped:
-                wrapper = state['element']
-                if self.driver.execute_script('return !!arguments[0].closest("[data-ipublish-question-group-type]")', wrapper):
-                    group = self.driver.execute_script('return arguments[0].closest("[data-ipublish-question-group-type]")', wrapper)
-                    if not self.publish_parser.group_submitted(group):
-                        continue
-                video = None
+            for pass_index in range(self.PUBLISH_MEDIA_MAX_PASSES):
                 try:
-                    self.driver.execute_script('arguments[0].scrollIntoView({block:"center"});', wrapper)
-                    tag = 'audio' if wrapper.get_attribute('data-lexical-node-type') == 'insert-audio' else 'video'
-                    video = WebDriverWait(self.driver, 15).until(
-                        lambda d: wrapper.find_elements(By.TAG_NAME, tag) or False)[0]
-                    self.driver.execute_script('arguments[0].muted=true; arguments[0].playbackRate=2; arguments[0].play();', video)
-                    duration = WebDriverWait(self.driver, 15).until(
-                        lambda d: d.execute_script('return Number.isFinite(arguments[0].duration) && arguments[0].duration || 0', video))
-                    print(f'    播放当前任务音视频（{int(duration)} 秒）')
-                    deadline = time.monotonic() + duration + 60
-                    while not self._should_stop() and time.monotonic() < deadline:
-                        progress = self.driver.execute_script(
-                            'return {ended:arguments[0].ended, error:!!arguments[0].error}', video)
-                        if progress['ended']:
-                            break
-                        if progress['error'] or self.stop_requested.wait(0.5):
-                            return None
-                    else:
-                        print('    视频未播放完成')
-                        return None
-                    played += 1
+                    wrappers = self.driver.find_elements(By.CSS_SELECTOR,
+                        '[data-lexical-node-type="insert-video"], '
+                        '[data-lexical-node-type="insert-audio"]')
+                    scoped = self._publish_scoped_groups(
+                        [{'element': wrapper} for wrapper in wrappers])
                 except Exception as exc:
-                    print(f'    视频播放失败: {str(exc)[:100]}')
+                    if self._is_window_closed_error(exc) or self._is_fatal_driver_error(exc):
+                        raise
+                    print(f'    读取任务音视频节点失败：{str(exc)[:100]}')
                     return None
-                finally:
+                pending = []
+                glossary_skipped = 0
+                for state in scoped:
+                    wrapper = state['element']
+                    key = self._publish_media_anchor(wrapper)
+                    if key and key in played_keys:
+                        continue
                     try:
-                        if video is not None:
-                            self.driver.execute_script('arguments[0].pause()', video)
+                        if (wrapper.get_attribute('data-uc-media-played') or '') == '1':
+                            continue
                     except Exception:
                         pass
+                    if self._is_inline_glossary_audio_wrapper(wrapper, scope_title=scope_title):
+                        self._publish_mark_media_seen(key, wrapper)
+                        glossary_skipped += 1
+                        continue
+                    group = self.driver.execute_script(
+                        'return arguments[0].closest("[data-ipublish-question-group-type]")',
+                        wrapper)
+                    if group and not self.publish_parser.group_submitted(group):
+                        continue
+                    pending.append((wrapper, key))
+                if glossary_skipped:
+                    print(f"    跳过词汇表内嵌单词发音按钮（{glossary_skipped} 个），保留正文阅读流程")
+                if not pending:
+                    if pass_index == 0:
+                        self._publish_expand_task_content(max_steps=6, wait=0.2)
+                    break
+                if not need_transcript:
+                    try:
+                        all_groups = self.publish_parser.collect_groups()
+                        scoped_groups = self._publish_scoped_groups(all_groups) if all_groups else []
+                        need_transcript = any(
+                            g.get('element') is not None and g.get('kind') != 'skip'
+                            for g in scoped_groups
+                        )
+                    except Exception:
+                        need_transcript = False
+                for index, (wrapper, key) in enumerate(pending, 1):
+                    if self._should_stop():
+                        return None
+                    played += self._publish_play_one_media(
+                        wrapper, key, index, len(pending), need_transcript=need_transcript)
+                if pass_index + 1 < self.PUBLISH_MEDIA_MAX_PASSES:
+                    self._publish_expand_task_content(max_steps=6, wait=0.25)
         return None if self._should_stop() else played
 
     QUIZ_SUPPORTED_KINDS = {
@@ -12810,12 +15027,382 @@ class AISolver:
                         continue
         return False
 
+    def _publish_quiz_link_belongs_to_scope(self, link_elem) -> bool:
+        """二次校验 quiz-paper-link 归属的最近章节标题，防止末尾章节越界误触发 Unit test。"""
+        scope = getattr(self, '_publish_scope', None)
+        if scope is None or getattr(scope, 'block_only', False):
+            return True
+        start_anchor = str(getattr(scope, 'start_anchor', '') or '').strip()
+        if not start_anchor:
+            return True
+        try:
+            probe = self.driver.execute_script("""
+                const [startId, link] = arguments;
+                if (!startId || !link) return {belongs: true};
+                const find = id => document.getElementById(id) ||
+                    [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                        .find(el => el.dataset.lexicalNodeAnchor === id);
+                const start = find(startId);
+                if (!start || !/^H[1-6]$/.test(start.tagName)) return {belongs: true};
+                const root = start.closest('.editor-content') || document.body;
+                const startRank = Number(start.tagName.slice(1));
+                const prevSameOrHigher = [...root.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(h =>
+                    !h.closest('[data-ipublish-question-group-type]') &&
+                    Number(h.tagName.slice(1)) <= startRank &&
+                    (h.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING)
+                );
+                const owner = prevSameOrHigher[prevSameOrHigher.length - 1] || null;
+                if (!owner) return {belongs: true};
+                const ownerTitle = (owner.innerText || owner.textContent || '').trim();
+                return {belongs: owner === start, ownerTitle};
+            """, start_anchor, link_elem)
+        except Exception:
+            return True
+        if isinstance(probe, dict) and probe.get('belongs') is False:
+            owner_title = str(probe.get('ownerTitle') or '').strip()
+            print(f"    测验卡片实际归属「{owner_title or '其他章节'}」而非当前任务「{scope.title}」，已拦截以防误交")
+            return False
+        return True
+
+    _QUIZ_RESULT_PATTERNS = (
+        re.compile(r'(?:最终|本轮|本次)(?:得分|成绩)\s*[：:]?\s*\d+(?:\.\d+)?'),
+        re.compile(r'共?答对\s*\d+\s*(?:/\s*\d+\s*题?|题)'),
+        re.compile(
+            r'(?<![\u4e00-\u9fffA-Za-z0-9])(?:(?:最终|本轮|本次)?(?:答题)?正确率)'
+            r'\s*(?:[：:]\s*\d+(?:\.\d+)?\s*%?|\d+(?:\.\d+)?\s*%)'
+        ),
+    )
+    _QUIZ_RESULT_EXCLUDED_PREFIX_RE = re.compile(
+        r'(?:要求|目标|需(?:要)?|至少|必须|达到|不低于|高于|超过|及格|合格|达标|'
+        r'标准|条件|及格线|合格线|最低|最高|平均|累计|历史|上一?轮|上一?次|上一?回|前一?轮|前一?次|往期)'
+        r'[ \t]*[：:，,]?[ \t]*$'
+    )
+    _QUIZ_RESULT_EXCLUDED_SUFFIX_RE = re.compile(
+        r'^[ \t]*(?:分|题)?[ \t]*(?:及以上|以上|及格|方可|即可|才可|才能|可通过|(?:为|算)?(?:合格|达标))'
+    )
+    _QUIZ_POST_SUBMIT_KEYWORDS = (
+        '最终得分', '本轮得分', '本次得分', '本轮成绩', '本次成绩',
+        '再次作答', '重新挑战', '重新作答', '再答一次', '再测一次', '再来一轮',
+        '进入下一轮', '继续挑战', '答案解析', '查看解析', '答题报告', '答题结果', '成绩提交',
+    )
+
+    @staticmethod
+    def _extract_quiz_round(text: str) -> Optional[int]:
+        rounds = [int(m.group(1)) for m in re.finditer(r'第\s*(\d+)\s*轮', text or '')]
+        return max(rounds) if rounds else None
+
+    @classmethod
+    def _extract_quiz_result_tokens(cls, text: str) -> Tuple[str, ...]:
+        body = text or ''
+        tokens: List[str] = []
+        for pattern in cls._QUIZ_RESULT_PATTERNS:
+            for match in pattern.finditer(body):
+                if cls._QUIZ_RESULT_EXCLUDED_PREFIX_RE.search(body[:match.start()]):
+                    continue
+                if cls._QUIZ_RESULT_EXCLUDED_SUFFIX_RE.search(body[match.end():]):
+                    continue
+                tokens.append(re.sub(r'\s+', ' ', match.group(0)).strip())
+        return tuple(tokens)
+
+    @classmethod
+    def _is_quiz_result_text(cls, text: str) -> bool:
+        return bool(cls._extract_quiz_result_tokens(text))
+
+    @classmethod
+    def _extract_quiz_post_submit_markers(cls, text: str) -> Tuple[str, ...]:
+        body = text or ''
+        markers: List[str] = []
+        for kw in cls._QUIZ_POST_SUBMIT_KEYWORDS:
+            count = body.count(kw)
+            if count:
+                markers.extend([kw] * count)
+        return tuple(markers)
+
+    @staticmethod
+    def _has_added_counts(before: Tuple[str, ...], after: Tuple[str, ...]) -> bool:
+        if not after:
+            return False
+        if not before:
+            return True
+        counts: Dict[str, int] = {}
+        for item in before:
+            counts[item] = counts.get(item, 0) + 1
+        for item in after:
+            remaining = counts.get(item, 0)
+            if remaining <= 0:
+                return True
+            counts[item] = remaining - 1
+        return False
+
+    @staticmethod
+    def _has_visible_quiz_submit_button(driver) -> bool:
+        for xpath in (
+            "//button[normalize-space(.)='提交']",
+            "//span[normalize-space(.)='提交']",
+        ):
+            try:
+                btns = driver.find_elements(By.XPATH, xpath) or []
+            except Exception:
+                continue
+            for el in btns:
+                try:
+                    if not hasattr(el, 'is_displayed') or el.is_displayed():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _find_visible_button(self, locator):
+        try:
+            btns = self.driver.find_elements(*locator) or []
+        except Exception:
+            return None
+        for btn in btns:
+            try:
+                if (not hasattr(btn, 'is_displayed') or btn.is_displayed()) and (
+                    not hasattr(btn, 'is_enabled') or btn.is_enabled()
+                ):
+                    return btn
+            except Exception:
+                continue
+        return None
+
+    def _find_visible_quiz_score_submit_button(self):
+        return self._find_visible_button((
+            By.XPATH,
+            "//button[contains(normalize-space(.), '成绩提交')] | //span[normalize-space(.)='成绩提交']",
+        ))
+
+    def _finalize_quiz_score_submit(self, frame) -> Optional[bool]:
+        """若多轮小测出分后出现「成绩提交」按钮，点击它并确认弹窗，使平台正式写入成绩与完成状态。
+
+        返回 None 表示无需二次提交；True 表示已提交确认；False 表示按钮存在但点击或确认失败。
+        """
+        score_btn = self._find_visible_quiz_score_submit_button()
+        if score_btn is None:
+            return None
+        controller = self._accuracy_controller()
+        if controller.enabled:
+            print(f'    提示：当前目标正确率为 {controller.label}，自动点击「成绩提交」将直接锁定本轮成绩')
+        if not WebDriverHelper.safe_click(self.driver, score_btn):
+            print('    「成绩提交」按钮点击失败，请手动确认最终成绩')
+            return False
+        print('    已点击「成绩提交」，正在确认写入最终成绩...')
+        confirm_loc = (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")
+        deadline = time.monotonic() + 8.0
+        while not self._should_stop() and time.monotonic() < deadline:
+            inner_hit = self._find_visible_button(confirm_loc)
+            if inner_hit is not None:
+                if not WebDriverHelper.safe_click(self.driver, inner_hit):
+                    print('    「成绩提交」二次确认按钮点击失败，请手动确认最终成绩')
+                    return False
+                self.stop_requested.wait(0.8)
+                return True
+            switched_parent = False
+            try:
+                self.driver.switch_to.parent_frame()
+                switched_parent = True
+                parent_confirm = self._find_visible_button(confirm_loc)
+            except Exception:
+                parent_confirm = None
+            if parent_confirm is not None:
+                clicked = WebDriverHelper.safe_click(self.driver, parent_confirm)
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    pass
+                if not clicked:
+                    print('    「成绩提交」二次确认按钮点击失败，请手动确认最终成绩')
+                    return False
+                self.stop_requested.wait(0.8)
+                return True
+            if switched_parent:
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    try:
+                        still_has_quiz_frame = bool(
+                            self.driver.find_elements(By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')
+                        )
+                    except Exception:
+                        still_has_quiz_frame = True
+                    if not still_has_quiz_frame:
+                        return True
+                    print('    「成绩提交」后切回测验框失败，请手动确认最终成绩')
+                    return False
+            if self._find_visible_quiz_score_submit_button() is None:
+                return True
+            try:
+                if '最终得分' in (self.driver.find_element(By.TAG_NAME, 'body').text or ''):
+                    return True
+            except Exception:
+                pass
+            if self.stop_requested.wait(0.35):
+                return False
+        print('    「成绩提交」未能确认写入最终成绩，请手动检查')
+        return False
+
+    def _publish_wait_quiz_groups_rendered(self, timeout: float = 6.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self._should_stop() and time.monotonic() < deadline:
+            try:
+                max_len = self.driver.execute_script("""
+                    const gs = [...document.querySelectorAll('[data-ipublish-question-group-type]')];
+                    if (!gs.length) return 0;
+                    return Math.max(...gs.map(g => (g.textContent || '').replace(/\\s+/g, ' ').trim().length));
+                """)
+            except Exception:
+                return True
+            if not isinstance(max_len, (int, float)) or max_len >= 12:
+                return True
+            if self.stop_requested.wait(0.25):
+                return False
+        return not self._should_stop()
+
+    def _publish_slide_carousel_to_group(self, group_el) -> None:
+        """横向轮播小测（如 Activating subject knowledge）：题组在视口右侧外时循环点「下一题」滑入。"""
+        probe_js = (
+            'const el = arguments[0]; if (!el || !el.getBoundingClientRect) return null; '
+            'const r = el.getBoundingClientRect(); '
+            'const vw = window.innerWidth || 0; '
+            'return {offRight: r.width > 0 && r.left >= Math.max(120, Math.floor(vw * 0.5)), left: r.left};'
+        )
+        try:
+            prev_left = None
+            for _ in range(6):
+                pos = self.driver.execute_script(probe_js, group_el)
+                if isinstance(pos, dict):
+                    off_right = pos.get('offRight') is True
+                    cur_left = pos.get('left')
+                else:
+                    off_right = pos is True
+                    cur_left = None
+                if not off_right:
+                    break
+                if (
+                    prev_left is not None
+                    and isinstance(cur_left, (int, float))
+                    and abs(cur_left - prev_left) < 1.0
+                ):
+                    break
+                prev_left = cur_left if isinstance(cur_left, (int, float)) else None
+                next_btns = self.driver.find_elements(
+                    By.XPATH, "//span[normalize-space(.)='下一题'] | //button[normalize-space(.)='下一题']"
+                ) or []
+                clicked_next = False
+                for nb in next_btns:
+                    try:
+                        if hasattr(nb, 'is_displayed') and not nb.is_displayed():
+                            continue
+                        if hasattr(nb, 'is_enabled') and not nb.is_enabled():
+                            continue
+                        if WebDriverHelper.safe_click(self.driver, nb):
+                            clicked_next = True
+                            if self.stop_requested.wait(0.35):
+                                return
+                            break
+                    except Exception:
+                        continue
+                if not clicked_next:
+                    break
+        except Exception:
+            pass
+
+    def _publish_confirm_and_wait_quiz_graded(
+        self,
+        frame,
+        pre_submit_round: Optional[int],
+        pre_submit_text: Optional[str] = None,
+    ) -> bool:
+        """兼容父框二次确认、iframe 内确认与无确认直接出分三种路径，并比对提交前后状态等待判分完成。"""
+        confirm_loc = (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")
+        effective_pre_round = (
+            pre_submit_round
+            if pre_submit_round is not None
+            else self._extract_quiz_round(pre_submit_text or '')
+        )
+        pre_result_tokens = self._extract_quiz_result_tokens(pre_submit_text or '')
+        pre_post_markers = self._extract_quiz_post_submit_markers(pre_submit_text or '')
+        confirm_clicked = False
+
+        def _click_confirm_if_visible() -> Optional[bool]:
+            switched_parent = False
+            try:
+                self.driver.switch_to.parent_frame()
+                switched_parent = True
+                parent_btn = self._find_visible_button(confirm_loc)
+            except Exception:
+                parent_btn = None
+            if parent_btn is not None:
+                ok = WebDriverHelper.safe_click(self.driver, parent_btn)
+                try:
+                    self.driver.switch_to.frame(frame)
+                except Exception:
+                    pass
+                return bool(ok)
+            if switched_parent:
+                self.driver.switch_to.frame(frame)
+            inner_btn = self._find_visible_button(confirm_loc)
+            if inner_btn is not None:
+                return bool(WebDriverHelper.safe_click(self.driver, inner_btn))
+            return None
+
+        def _quiz_graded(drv) -> bool:
+            body_txt = drv.find_element(By.TAG_NAME, 'body').text or ''
+            cur_result_tokens = self._extract_quiz_result_tokens(body_txt)
+            if self._has_added_counts(pre_result_tokens, cur_result_tokens):
+                return True
+            if effective_pre_round is not None:
+                cur_round = self._extract_quiz_round(body_txt)
+                if cur_round is not None and cur_round > effective_pre_round:
+                    return True
+            if self._has_visible_quiz_submit_button(drv):
+                return False
+            cur_post_markers = self._extract_quiz_post_submit_markers(body_txt)
+            if self._has_added_counts(pre_post_markers, cur_post_markers):
+                return True
+            return confirm_clicked and bool(cur_result_tokens)
+
+        clicked_immediate = _click_confirm_if_visible()
+        if clicked_immediate is False:
+            return False
+        if clicked_immediate is True:
+            confirm_clicked = True
+        else:
+            try:
+                already_graded = _quiz_graded(self.driver)
+            except Exception:
+                already_graded = False
+            if not already_graded:
+                self.driver.switch_to.parent_frame()
+                parent_confirm = None
+                try:
+                    parent_confirm = WebDriverWait(self.driver, 4).until(EC.element_to_be_clickable(confirm_loc))
+                except Exception:
+                    parent_confirm = None
+                if parent_confirm:
+                    if not WebDriverHelper.safe_click(self.driver, parent_confirm):
+                        self.driver.switch_to.frame(frame)
+                        return False
+                    confirm_clicked = True
+                self.driver.switch_to.frame(frame)
+                if not parent_confirm:
+                    inner_hit = self._find_visible_button(confirm_loc)
+                    if inner_hit is not None:
+                        if not WebDriverHelper.safe_click(self.driver, inner_hit):
+                            return False
+                        confirm_clicked = True
+
+        WebDriverWait(self.driver, 30).until(_quiz_graded)
+        return True
+
     def _publish_process_quiz(self):
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
                 return False
             links = self.driver.find_elements(By.CSS_SELECTOR, '[data-lexical-node-type="quiz-paper-link"]')
             scoped = self._publish_scoped_groups([{'element': link} for link in links])
+            scoped = [item for item in scoped if self._publish_quiz_link_belongs_to_scope(item['element'])]
             if not scoped:
                 return None
             if len(scoped) != 1:
@@ -12838,6 +15425,8 @@ class AISolver:
                     (By.CSS_SELECTOR, 'iframe[src*="/learner/testing/"]')))
                 self.driver.switch_to.frame(frame)
                 WebDriverWait(self.driver, 20).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-ipublish-question-group-type]'))
+                if not self._publish_wait_quiz_groups_rendered():
+                    return False
                 text = self.driver.find_element(By.TAG_NAME, 'body').text
                 if '最终得分' in text or '再次作答' in text:
                     print('    单元测试已有成绩，保留现有结果')
@@ -12881,6 +15470,8 @@ class AISolver:
                     parsed.append((state, kind, questions, group_passages))
                 if not parsed:
                     return False
+                total_questions = sum(len(qs) for _, _, qs, _ in parsed)
+                executed_count = 0
                 for state, kind, questions, group_passages in parsed:
                     self.ai_client.force_reset('单元测试题组')
                     for passage in group_passages:
@@ -12906,35 +15497,47 @@ class AISolver:
                         prepared_items, enforce_submit_floor=False
                     )
                     for (question, _), answer in zip(prepared_items, adjusted_answers):
+                        self._publish_slide_carousel_to_group(state.get('element'))
                         if not answer or not self.publish_executor.execute(question, answer):
                             print('    测试未完整填写，保留当前进度')
                             return False
-                text = self.driver.find_element(By.TAG_NAME, 'body').text
-                progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
-                if not progress or int(progress.group(1)) == 0 or len(set(progress.groups())) != 1:
+                        executed_count += 1
+                text = self.driver.find_element(By.TAG_NAME, 'body').text or ''
+                if '答题卡共计' in text:
+                    progress = re.search(r'答题卡共计\s*(\d+)\s*题\s*(\d+)\s*/\s*(\d+)', text)
+                    if not progress or int(progress.group(1)) == 0 or len(set(progress.groups())) != 1:
+                        print('    无法确认测试全部答完，不提交')
+                        return False
+                elif total_questions <= 0 or executed_count != total_questions:
                     print('    无法确认测试全部答完，不提交')
                     return False
-                submit = self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
+                pre_submit_round = self._extract_quiz_round(text)
+                submit = (
+                    self.driver.find_elements(By.XPATH, "//button[.//span[normalize-space(.)='提交']]")
+                    or self.driver.find_elements(By.XPATH, "//span[normalize-space(.)='提交']")
+                )
                 if not submit or not WebDriverHelper.safe_click(self.driver, submit[-1]):
                     return False
-                self.driver.switch_to.parent_frame()
-                confirm = WebDriverWait(self.driver, 10).until(EC.element_to_be_clickable(
-                    (By.XPATH, "//button[normalize-space(.)='确 定' or normalize-space(.)='确定']")))
-                if not WebDriverHelper.safe_click(self.driver, confirm):
+                if not self._publish_confirm_and_wait_quiz_graded(frame, pre_submit_round, pre_submit_text=text):
                     return False
-                self.driver.switch_to.frame(frame)
-                WebDriverWait(self.driver, 30).until(lambda d: '最终得分' in d.find_element(By.TAG_NAME, 'body').text)
+                if self._finalize_quiz_score_submit(frame) is False:
+                    print('    单元测试已完成本轮判分，但最终「成绩提交」失败，请手动确认')
+                    return False
                 print('    单元测试已提交并生成成绩')
                 return True
             except Exception as exc:
-                print(f'    单元测试处理失败: {str(exc)[:100]}')
+                print(f'    单元测试处理失败: {type(exc).__name__}: {str(exc)[:100]}')
                 return False
 
-    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 30.0) -> bool:
+    def _publish_prepare_scope(self, task_name: str = '', timeout: float = 45.0) -> bool:
         self._publish_scope = None
         deadline = time.monotonic() + timeout
+        reopened = False
+        anchor_missing_since = None
+        retryable = bool(task_name) and not task_name.startswith('quick_current_page_')
         reason = '未能进入任务内容'
         while not self._should_stop() and time.monotonic() < deadline:
+            anchor_missing = False
             try:
                 route = self._publish_current_url()
                 frame = PublishPlayer.find_frame(self.driver)
@@ -12964,7 +15567,25 @@ class AISolver:
                     return True
             except Exception as exc:
                 reason = str(exc)
-            if self.stop_requested.wait(0.2):
+                anchor_missing = any(marker in reason for marker in self.ANCHOR_MISSING_REASONS)
+            if anchor_missing:
+                # 连续缺失计时：中途出现其他错误（如等待 iframe）时清零，避免瞬时缺失立刻触发
+                if anchor_missing_since is None:
+                    anchor_missing_since = time.monotonic()
+            else:
+                anchor_missing_since = None
+            if (retryable and not reopened and anchor_missing_since is not None
+                    and time.monotonic() - anchor_missing_since >= 15.0):
+                reopened = True
+                anchor_missing_since = None
+                print("    阅读器未渲染出任务锚点，改用新标签页重新打开...")
+                if self._publish_open_task_in_new_tab():
+                    # 新标签页要重新加载整章：5 秒固定等待之外再留满 25 秒加载余量
+                    deadline = max(deadline, time.monotonic() + 5.0 + 25.0)
+                    if self.stop_requested.wait(5.0):
+                        return False
+                    continue
+            if self.stop_requested.wait(0.3):
                 return False
         print(f"    无法确认当前任务范围：{reason}，停止当前任务")
         return False
@@ -12974,6 +15595,25 @@ class AISolver:
         if scope is None:
             return groups
         return scope.select(self.driver, groups)
+
+    def _publish_recover_scope(self, groups: List[Dict]) -> List[Dict]:
+        """范围内 0 组但页面确有题组时，滚动触发懒加载后重新确定范围。"""
+        scope = getattr(self, '_publish_scope', None)
+        start = (re.sub(r'\s+', ' ', str(getattr(scope, 'start_anchor', '') or '')).strip()[:40]
+                 if scope is not None else '无')
+        print(f"    [范围] 范围内 0 个题组，但页面有 {len(groups)} 个；"
+              f"滚动加载后重新确定范围（start={start or '无'}）")
+        if getattr(self, '_publish_scope_recoveries', 0) < 2:
+            self._publish_scope_recoveries = getattr(self, '_publish_scope_recoveries', 0) + 1
+            self._publish_expand_task_content(max_steps=10, wait=0.3)
+        try:
+            latest = self.publish_parser.collect_groups()
+            scoped = self._publish_scoped_groups(latest)
+        except Exception as exc:
+            print(f"    [范围] 重新确定范围失败：{str(exc)[:100]}")
+            return []
+        print(f"    [范围] 重新确定后范围 {len(scoped)}/{len(latest)}")
+        return scoped
 
     def _publish_group_in_scope(self, group) -> bool:
         try:
@@ -12990,7 +15630,11 @@ class AISolver:
                 groups = self._publish_scoped_groups(self.publish_parser.collect_groups())
                 before = len(groups)
                 if not groups:
-                    return False
+                    # 范围内还没有题组：滚动一段触发懒加载，让下一轮重新取范围
+                    if getattr(self, '_publish_empty_scope_revealed', False):
+                        return False
+                    self._publish_empty_scope_revealed = True
+                    return self._publish_expand_task_content(max_steps=4, wait=0.25)
                 self.driver.execute_script(
                     "arguments[0].scrollIntoView({block: 'end', inline: 'nearest'});",
                     groups[-1]['element'])
@@ -13004,17 +15648,197 @@ class AISolver:
                 return True
             return False
 
+    def _publish_diag_reset(self) -> None:
+        self._publish_diag = {
+            'iframe_failed': False,
+            'no_groups': False,
+            'body_not_rendered': False,
+            'parse_empty': [],
+            'unknown_type': [],
+            'render_failed': [],
+        }
+        self._publish_logged_events = set()
+        parser = getattr(self, 'publish_parser', None)
+        if parser is not None:
+            parser.missing_group_type_logged = False
+
+    def _publish_diag_add(self, bucket: str, group_type: str, key: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        item = {'type': group_type or '(无类型)', 'key': self._publish_diag_key(key)}
+        target = self._publish_diag.setdefault(bucket, [])
+        if item not in target:
+            target.append(item)
+
+    def _publish_diag_flag(self, name: str) -> None:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
+        self._publish_diag[name] = True
+
+    @staticmethod
+    def _publish_diag_key(key: str) -> str:
+        return re.sub(r'\s+', ' ', key or '').strip()[:120] or '未知'
+
+    @staticmethod
+    def _publish_diag_item_text(item: Dict[str, str]) -> str:
+        return f"{item.get('type') or '(无类型)'}（容器 {item.get('key') or '未知'}）"
+
+    @staticmethod
+    def _publish_log_short(text: str, limit: int = 80) -> str:
+        if not isinstance(text, str):
+            text = '' if text is None else str(text)
+        return re.sub(r'\s+', ' ', text).strip()[:limit]
+
+    def _publish_group_container(self, group) -> str:
+        """题组容器标识：优先元素 id，没有 id 时退回题组 key；统一截断，避免日志过长。"""
+        try:
+            group_id = (group.get_attribute('id') or '').strip()
+        except Exception:
+            group_id = ''
+        if group_id:
+            return self._publish_log_short(group_id, 60)
+        try:
+            return self._publish_log_short(self.publish_parser.group_key(group), 60) or '未知'
+        except Exception:
+            return '未知'
+
+    def _publish_log_group_event(self, tag: str, group, group_type: str,
+                                 detail: str = '') -> None:
+        """记录一次静默跳过事件；同一任务内同一类型事件只打一次，避免重复刷屏。"""
+        try:
+            container = self._publish_group_container(group)
+            event_key = (tag, container)
+            seen = getattr(self, '_publish_logged_events', None)
+            if seen is None:
+                seen = set()
+                self._publish_logged_events = seen
+            if event_key in seen:
+                return
+            seen.add(event_key)
+            suffix = f"，{detail}" if detail else ''
+            print(f"    [采集] {tag}：题组类型={group_type or '(无类型)'} "
+                  f"容器={container}{suffix}")
+        except Exception:
+            return
+
+    def _publish_log_task_snapshot(self, task_name: str = '') -> None:
+        """任务级题组快照：只打印一行聚合摘要，用于区分“真没内容”和“题组被静默跳过”。"""
+        try:
+            with PublishFrameContext(self.driver) as context:
+                if not context.entered:
+                    return
+                parser = self.publish_parser
+                groups = parser.collect_groups()
+                scope = getattr(self, '_publish_scope', None)
+                scoped = groups
+                if scope is not None:
+                    try:
+                        scoped = scope.select(self.driver, groups)
+                    except Exception:
+                        scoped = groups
+                type_counts: Dict[str, int] = {}
+                for state in groups:
+                    group_type = state.get('type') or '(无类型)'
+                    type_counts[group_type] = type_counts.get(group_type, 0) + 1
+                distribution = '，'.join(
+                    f"{group_type}:{count}" for group_type, count in type_counts.items()) or '无'
+                try:
+                    qid_counts = self.driver.execute_script(
+                        "return arguments[0].map(g => g.querySelectorAll('[data-question-id]').length);",
+                        [state['element'] for state in groups]) or []
+                except Exception:
+                    qid_counts = []
+                details = []
+                for index, state in enumerate(groups):
+                    qid_count = qid_counts[index] if index < len(qid_counts) else 0
+                    details.append(
+                        f"{state.get('type') or '(无类型)'}"
+                        f"(qid={qid_count},容器={self._publish_group_container(state['element'])})")
+                anchors = f"start={self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                start_text = self._publish_log_short(getattr(scope, 'title', ''), 30)
+                if start_text:
+                    anchors += f"({start_text})"
+                end_anchor = getattr(scope, 'end_anchor', '') or ''
+                if end_anchor:
+                    end_text = ''
+                    try:
+                        end_text = self.driver.execute_script("""
+                            const id = arguments[0];
+                            const el = document.getElementById(id) ||
+                                [...document.querySelectorAll('[data-lexical-node-anchor]')]
+                                    .find(item => item.dataset.lexicalNodeAnchor === id);
+                            return el ? (el.innerText || el.textContent || '') : '';
+                        """, end_anchor) or ''
+                    except Exception:
+                        end_text = ''
+                    anchors += (f",end={self._publish_log_short(end_anchor, 40)}"
+                                f"({self._publish_log_short(end_text, 30) or '无文本'})")
+                truncated = '是' if len(scoped) < len(groups) else '否'
+                print(
+                    f"    [题组快照] 任务={self._publish_log_short(task_name, 80) or '未知'}"
+                    f"/section={self._publish_log_short(getattr(self, '_current_task_section', ''), 60) or '未知'}"
+                    f" | 题组总数={len(groups)} | 类型分布={distribution}"
+                    f" | 明细={'；'.join(details) if details else '无'}"
+                    f" | 锚点 {anchors} | 范围截断={truncated}"
+                    f"（范围 {len(scoped)}/{len(groups)}）"
+                )
+        except Exception as exc:
+            print(f"    [采集] 题组快照生成失败：{str(exc)[:120]}")
+
+    def _publish_frame_body_rendered(self) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const root = document.querySelector('.editor-content') || document.body;
+                if (!root) return false;
+                const text = (root.innerText || root.textContent || '').trim();
+                return !!text || !!root.querySelector('[data-lexical-node-type], [data-question-id]');
+            """))
+        except Exception:
+            return False
+
+    def _publish_print_skip_diagnostics(self) -> None:
+        diag = getattr(self, '_publish_diag', None) or {}
+        for item in diag.get('unknown_type', []):
+            print(f"      题组类型不认识：{self._publish_diag_item_text(item)}")
+        for item in diag.get('parse_empty', []):
+            print(f"      有题组但解析出 0 道题：{self._publish_diag_item_text(item)}")
+        for item in diag.get('render_failed', []):
+            print(f"      题组正文未渲染出来：{self._publish_diag_item_text(item)}")
+
+    def _publish_no_content_reason(self) -> str:
+        diag = getattr(self, '_publish_diag', None) or {}
+        if diag.get('iframe_failed'):
+            return "当前任务没有可处理内容：未能进入 ipublish 内容 iframe（iframe 未渲染）"
+        if diag.get('body_not_rendered'):
+            return "当前任务没有可处理内容：iframe 已进入但正文内容没渲染出来"
+        if diag.get('no_groups'):
+            return "当前任务没有可处理内容：正文已渲染，但页面里没有任何题组"
+        if diag.get('parse_empty'):
+            return "当前任务没有可处理内容：有题组但解析出 0 道题"
+        if diag.get('unknown_type'):
+            return "当前任务没有可处理内容：题组类型不认识"
+        if diag.get('render_failed'):
+            return "当前任务没有可处理内容：有题组但正文内容没渲染出来"
+        return "当前任务没有可处理的题目或视频，请检查课程目录中的实际进度"
+
     def _publish_process_next_group(self) -> str:
+        if getattr(self, '_publish_diag', None) is None:
+            self._publish_diag_reset()
         self.publish_executor.dismiss_rules_popup()
         with PublishFrameContext(self.driver) as context:
             if not context.entered:
-                print("    未能进入 ipublish 内容 iframe")
+                self._publish_diag_flag('iframe_failed')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'error'
 
             parser = self.publish_parser
             groups = parser.collect_groups()
             if not groups:
-                print("    内容层没有找到题目组（可能仍在加载）")
+                if self._publish_frame_body_rendered():
+                    self._publish_diag_flag('no_groups')
+                else:
+                    self._publish_diag_flag('body_not_rendered')
+                print(f"    {self._publish_no_content_reason()}")
                 return 'done'
 
             try:
@@ -13022,6 +15846,22 @@ class AISolver:
             except ValueError as exc:
                 print(f"    {exc}")
                 return 'error'
+
+            if not scoped_groups:
+                # 锚点识别时题组可能还没渲染完；先滚动再取一次，避免误判为空
+                scoped_groups = self._publish_recover_scope(groups)
+            scoped_ids = {id(state) for state in scoped_groups}
+            scope = getattr(self, '_publish_scope', None)
+            scope_detail = ''
+            if scope is not None:
+                scope_detail = (f"任务范围 start="
+                                f"{self._publish_log_short(getattr(scope, 'start_anchor', ''), 40) or '无'}"
+                                f" end={self._publish_log_short(getattr(scope, 'end_anchor', ''), 40) or '无'}")
+            for state in groups:
+                if id(state) not in scoped_ids:
+                    self._publish_log_group_event(
+                        '题组被任务范围过滤', state['element'], state.get('type', ''),
+                        scope_detail)
 
             for passage in parser.collect_passages(groups):
                 self.ai_client.add_passage_if_new(passage)
@@ -13032,8 +15872,17 @@ class AISolver:
                 if state['kind'] in self.ANSWER_API_ITEM_KINDS:
                     answer_index += 1
                 if state['kind'] == 'skip':
+                    self._publish_log_group_event(
+                        '题组被分类为 skip（静态阅读/讨论区）',
+                        state['element'], state.get('type', ''))
                     continue
+                if state['kind'] == 'unknown':
+                    self._publish_diag_add(
+                        'unknown_type', state.get('type', ''),
+                        self._publish_group_container(state['element']))
                 if parser.group_submitted(state['element']):
+                    self._publish_log_group_event(
+                        '题组已提交，跳过', state['element'], state.get('type', ''))
                     continue
                 key = parser.group_key(state['element'])
                 if key in self._publish_processed_groups:
@@ -13041,7 +15890,7 @@ class AISolver:
                 if state['kind'] == 'upload':
                     print(f"    需要手动上传附件的题目组: {state['type']}")
                     self._publish_processed_groups.add(key)
-                    return 'skipped'
+                    return 'skipped_upload'
                 if state['kind'] == 'ai_oral':
                     print('    AI 口语对话需要在平台内完成')
                     self._publish_processed_groups.add(key)
@@ -13091,6 +15940,8 @@ class AISolver:
 
         if not self._publish_wait_group_rendered(group):
             print("    题目组滚动后仍未渲染，跳过该组（下次再处理）")
+            self._publish_diag_add(
+                'render_failed', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
 
@@ -13103,6 +15954,8 @@ class AISolver:
         print(f"\n    题目组 {group_type}：{len(questions)} 道题")
         if not questions:
             print("    该题目组没有可解析的题目，跳过")
+            self._publish_diag_add(
+                'parse_empty', group_type, self._publish_group_container(group))
             self._publish_processed_groups.add(key)
             return 'skipped'
         self._last_question_types = set(getattr(self, '_last_question_types', None) or ()) | {q.q_type for q in questions}
@@ -13127,9 +15980,17 @@ class AISolver:
             if not self._publish_prepare_media(group):
                 return False
             for question in questions:
-                if self._should_stop() or not self._publish_group_in_scope(group):
+                if self._should_stop():
                     return False
-                if not self._publish_select_record_question(group, question):
+                group = self._publish_refresh_group(group, key)
+                self._publish_rebind_record_question(group, question)
+                if not self._publish_group_in_scope(group):
+                    fresh = self._publish_find_group_by_key(key)
+                    if fresh is None or fresh is group or not self._publish_group_in_scope(fresh):
+                        return False
+                    group = fresh
+                    self._publish_rebind_record_question(group, question)
+                if not self._publish_select_record_question(group, question, key=key):
                     print("    无法切换到口语小题，不提交")
                     return False
                 if self.publish_executor.publish_record_uploaded(question):
@@ -13150,6 +16011,8 @@ class AISolver:
                     if not answer or self._should_stop():
                         print("    AI 未返回口语稿")
                         return False
+                    group = self._publish_refresh_group(group, key)
+                    self._publish_rebind_record_question(group, question)
                 if self.publish_executor.execute(question, answer):
                     filled += 1
         else:
@@ -13227,10 +16090,9 @@ class AISolver:
                 print("    提交前未能重新进入内容 iframe")
                 return False
             submit_group = group
-            if popup_closed:
-                relocated = self._publish_find_group_by_key(key)
-                if relocated is not None:
-                    submit_group = relocated
+            relocated = self._publish_find_group_by_key(key)
+            if relocated is not None:
+                submit_group = relocated
             if not self._publish_wait_group_rendered(submit_group, timeout=6):
                 print("    提交前题目组未渲染，跳过该组")
                 self._publish_processed_groups.add(key)
@@ -13330,28 +16192,97 @@ class AISolver:
                 continue
         return count
 
-    def _publish_select_record_question(self, group, question: Question) -> bool:
-        nodes = self.publish_parser._question_nodes(group)
-        target = question.element.get_attribute('data-question-id')
-        for _ in range(len(nodes) + 1):
+    def _publish_refresh_group(self, group, key: str):
+        if group is not None:
+            try:
+                group.get_attribute('data-ipublish-question-group-type')
+                return group
+            except StaleElementReferenceException:
+                pass
+            except Exception:
+                return group
+        if key:
+            fresh = self._publish_find_group_by_key(key)
+            if fresh is not None:
+                return fresh
+        return group
+
+    def _publish_rebind_record_question(self, group, question: Question) -> None:
+        question.group = group
+        qid = (getattr(question, 'question_id', '') or '').strip()
+        if question.element is not None:
+            try:
+                current_id = (question.element.get_attribute('data-question-id') or '').strip()
+                if current_id and not qid:
+                    question.question_id = current_id
+                return
+            except StaleElementReferenceException:
+                pass
+            except Exception:
+                return
+        if not qid or group is None:
+            return
+        try:
+            nodes = self.publish_parser._question_nodes(group)
+        except Exception:
+            nodes = []
+        for node in nodes:
+            try:
+                if (node.get_attribute('data-question-id') or '').strip() == qid:
+                    question.element = node
+                    return
+            except Exception:
+                continue
+
+    def _publish_select_record_question(self, group, question: Question, key: str = '') -> bool:
+        target = (getattr(question, 'question_id', '') or '').strip()
+        if not target and question.element is not None:
+            try:
+                target = (question.element.get_attribute('data-question-id') or '').strip()
+            except StaleElementReferenceException:
+                group = self._publish_refresh_group(group, key)
+        if not target:
+            return False
+        question.question_id = target
+        max_attempts = 4
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
             if self._should_stop():
                 return False
-            visible = [i for i, node in enumerate(nodes) if node.is_displayed()]
-            desired = next((i for i, node in enumerate(nodes)
-                            if node.get_attribute('data-question-id') == target), -1)
-            if desired < 0:
-                return False
-            if desired in visible:
-                return True
-            if len(visible) != 1:
-                return False
-            label = '下一个' if visible[0] < desired else '上一个'
-            buttons = group.find_elements(By.CSS_SELECTOR, '[class*="q-oral-header_handle-btn"]')
-            button = next((item for item in buttons
-                           if label in (item.text or '') and
-                           'disabled' not in (item.get_attribute('class') or '').lower()), None)
-            if not button or not WebDriverHelper.safe_click(self.driver, button):
-                return False
+            try:
+                nodes = self.publish_parser._question_nodes(group)
+                if not nodes:
+                    return False
+                max_attempts = max(max_attempts, len(nodes) + 2)
+                desired = next(
+                    (i for i, node in enumerate(nodes)
+                     if (node.get_attribute('data-question-id') or '').strip() == target),
+                    -1,
+                )
+                if desired < 0:
+                    return False
+                visible = [i for i, node in enumerate(nodes) if node.is_displayed()]
+                if desired in visible:
+                    question.group = group
+                    question.element = nodes[desired]
+                    return True
+                if len(visible) != 1:
+                    return False
+                label = '下一个' if visible[0] < desired else '上一个'
+                buttons = group.find_elements(By.CSS_SELECTOR, '[class*="q-oral-header_handle-btn"]')
+                button = next((item for item in buttons
+                               if label in (item.text or '') and
+                               'disabled' not in (item.get_attribute('class') or '').lower()), None)
+                if not button or not WebDriverHelper.safe_click(self.driver, button):
+                    return False
+            except StaleElementReferenceException:
+                fresh = self._publish_find_group_by_key(key) if key else None
+                if fresh is not None:
+                    group = fresh
+                if self.stop_requested.wait(0.2):
+                    return False
+                continue
             if self.stop_requested.wait(0.3):
                 return False
         return False
@@ -13374,6 +16305,14 @@ class AISolver:
                 return False
             if skip_transcription:
                 continue
+            if is_video:
+                subtitle = self._fetch_publish_subtitle_transcript(wrapper)
+                if self._should_stop():
+                    return False
+                if subtitle:
+                    if self.ai_client.add_video_transcript_if_new(subtitle):
+                        print(f"    已提取任务音视频文稿（官方字幕，{len(subtitle)} 字符）")
+                    continue
             url = (wrapper.get_attribute('data-video-url') if is_video
                    else media[0].get_attribute('src')) or ''
             if urlsplit(url).scheme not in ('http', 'https'):
@@ -13438,7 +16377,7 @@ class AISolver:
             f"本题目组共 {len(fill_questions)} 道小题、{total_blanks} 个空，"
             f"请按空号 1..{total_blanks} 连续编号作答，"
             "不要按小题再分组，也不要在答案里加括号或额外题号，"
-            "例如：1.answer1 2.answer2 3.answer3\n"
+            "例如：1. answer1 2. answer2 3. answer3\n"
             + '\n'.join(ranges) + '\n'
         )
 
@@ -13505,10 +16444,29 @@ class AISolver:
                 return self._shift_blank_answer(answer, blank_offset, count, total_blanks)
         return answer
 
+    _SENTENCE_END_PUNCT = '.!?。！？'
+    _NON_SENTENCE_END_ABBREV_RE = re.compile(
+        r'(?:^|[\s(\["\'“‘（,/、])(?:e\.g|i\.e|vs|cf|approx|vol|pp)\.$',
+        re.IGNORECASE,
+    )
+
     @staticmethod
     def _sanitize_fill_answer(answer: str) -> str:
-        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', answer or '')
+        cleaned = AnswerExecutor._strip_trailing_ai_notes(answer or '')
+        cleaned = re.sub(r'(?<=\d\.)\s*\(\s*\d+\s*\)', ' ', cleaned)
         return re.sub(r'[ \t]+', ' ', cleaned).strip()
+
+    @staticmethod
+    def _format_numbered_blank_answers(values: List[str]) -> str:
+        parts = []
+        for index, value in enumerate(values):
+            # 先 strip：既跳纯空白项（不输出空题号），也避免前导空格让 " 60%" 绕过数字判断
+            text = '' if value is None else str(value).strip()
+            if not text:
+                continue
+            sep = '. ' if text[0].isdigit() else '.'
+            parts.append(f'{index + 1}{sep}{text}')
+        return ' '.join(parts)
 
     def _normalize_fill_answer_capitalization(self, question: Question, answer: str) -> str:
         count = question.answer_count or 1
@@ -13516,8 +16474,7 @@ class AISolver:
         if not values or not any(values):
             return answer
         values = self._capitalize_sentence_initial_answers(question.text, values)
-        return ' '.join(f'{index + 1}.{value}'
-                        for index, value in enumerate(values) if value)
+        return self._format_numbered_blank_answers(values)
 
     @staticmethod
     def _capitalize_sentence_initial_answers(text: str, values: List[str]) -> List[str]:
@@ -13531,7 +16488,13 @@ class AISolver:
                 continue
             if not needs_capital:
                 prefix = text[:position].rstrip()
-                needs_capital = (not prefix) or prefix[-1] in '.!?;:。！？；：'
+                needs_capital = (
+                    (not prefix)
+                    or (
+                        prefix[-1] in AISolver._SENTENCE_END_PUNCT
+                        and not AISolver._NON_SENTENCE_END_ABBREV_RE.search(prefix)
+                    )
+                )
             if needs_capital and value and value[0].isalpha():
                 value = value[0].upper() + value[1:]
             result.append(value)
@@ -13543,8 +16506,7 @@ class AISolver:
         parse_count = max(offset + count, total_blanks)
         parsed = AnswerExecutor._parse_banked_answer(answer, parse_count)
         values = parsed[offset:offset + count]
-        return ' '.join(f'{index + 1}.{value}'
-                        for index, value in enumerate(values) if value)
+        return AISolver._format_numbered_blank_answers(values)
 
     def _publish_advance_page(self) -> bool:
         before_url = self._publish_current_url()
@@ -13569,6 +16531,72 @@ class AISolver:
             return self.driver.current_url or ''
         except Exception:
             return ''
+
+    def _publish_open_task_in_new_tab(self) -> bool:
+        """阅读器会话偶发只挂载首屏正文；在新标签页重开可恢复完整渲染。"""
+        url = self._publish_current_url()
+        if not url or urlsplit(url).scheme not in ('http', 'https'):
+            return False
+        PublishPlayer.reset(self.driver)
+        try:
+            previous = self.driver.current_window_handle
+        except Exception:
+            return False
+        new_handle = None
+        try:
+            self.driver.switch_to.new_window('tab')
+            new_handle = self.driver.current_window_handle
+            # 新标签页是新的 Page target，启动阶段注入的脚本和保活设置不会自动继承
+            self._publish_rearm_new_tab(self.driver)
+            self.driver.get(url)
+        except Exception as exc:
+            print(f"    新标签页打开任务失败：{str(exc)[:80]}")
+            self._publish_restore_after_failed_tab(new_handle, previous)
+            return False
+        # 关掉旧标签页，否则整轮任务会累积多个仍停在「单元学习规则」弹窗上的阅读器窗口
+        if previous and previous != new_handle:
+            try:
+                self.driver.switch_to.window(previous)
+                self.driver.execute_script('window.onbeforeunload = null;')
+                self.driver.close()
+            except Exception:
+                pass
+            try:
+                self.driver.switch_to.window(new_handle)
+            except Exception as exc:
+                print(f"    关闭旧标签页后切换失败：{str(exc)[:80]}")
+                return False
+        self.publish_executor.dismiss_rules_popup()
+        return True
+
+    @staticmethod
+    def _publish_rearm_new_tab(driver) -> None:
+        """补装启动阶段只作用于原 Page target 的注入脚本与后台保活设置。"""
+        scripts = [
+            "Object.defineProperty(navigator, 'webdriver', {get: () => false});",
+            RECORD_MIC_BOOTSTRAP_JS,
+        ]
+        for source in scripts:
+            try:
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+            except Exception as exc:
+                print(f"    新标签页脚本注入失败：{str(exc)[:80]}")
+        # 焦点/生命周期保活与后台可见性守卫和启动阶段共用同一实现
+        UCampusBot._apply_background_keepalive(driver)
+
+    def _publish_restore_after_failed_tab(self, new_handle, previous) -> None:
+        """新标签页加载失败时关掉空白页并切回原标签，避免后续在空白页空转。"""
+        try:
+            if new_handle and new_handle != previous:
+                self.driver.switch_to.window(new_handle)
+                self.driver.close()
+        except Exception:
+            pass
+        try:
+            if previous:
+                self.driver.switch_to.window(previous)
+        except Exception:
+            pass
 
     def _publish_content_length(self) -> int:
         with PublishFrameContext(self.driver) as context:
@@ -13650,7 +16678,7 @@ class AISolver:
                 text_preview = '|'.join(stable)
             option_preview = "|".join(opt.text[:30] for opt in q.options[:4])
             page_progress = ""
-            if q.q_type == QuestionType.RECORD:
+            if q.q_type in (QuestionType.RECORD, QuestionType.VIDEO):
                 try:
                     page_progress = self.driver.execute_script("""
                         const progress = document.querySelector('.comp-question-progress .percent');
@@ -13732,7 +16760,7 @@ class AISolver:
                     if btn.is_displayed() and btn.is_enabled():
                         text = btn.text.lower()
                         aria_label = (btn.get_attribute('aria-label') or '').lower()
-                        if any(k in text or k in aria_label for k in ['下一题', 'next', '下一页', 'next question']):
+                        if any(k in text or k in aria_label for k in ['下一题', '下一步', 'next', '下一页', 'next question']):
                             return btn
             except Exception as e:
                 error_msg = str(e)
@@ -13746,7 +16774,7 @@ class AISolver:
                 if not btn.is_displayed():
                     continue
                 text = btn.text.lower()
-                if any(k in text for k in ['下一题', 'next question', '下一页', 'next']):
+                if any(k in text for k in ['下一题', '下一步', 'next question', '下一页', 'next']):
                     if 'submit' not in text and '提交' not in text:
                         return btn
         except:
@@ -13873,7 +16901,17 @@ class AISolver:
         try:
             res = self.driver.execute_script("""
                 const clean = t => (t || '').replace(/\\s+/g, ' ').trim();
-                const vis = el => !!el && !!el.getClientRects().length;
+                const styleVisible = el => {
+                    if (!el) return false;
+                    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    return !style || (style.display !== 'none' && style.visibility !== 'hidden');
+                };
+                const vis = el => {
+                    if (!el) return false;
+                    if (el.getClientRects && el.getClientRects().length) return true;
+                    const wrap = typeof el.closest === 'function' ? el.closest('.ant-modal-wrap') : null;
+                    return !!(wrap && styleVisible(wrap) && styleVisible(el));
+                };
                 const containers = [...document.querySelectorAll(
                     '[role="dialog"], .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"]'
                 )].filter(el => vis(el) && !el.classList.contains('ant-modal-mask'));
@@ -13968,47 +17006,133 @@ class AISolver:
             time.sleep(retry)
         return True
 
-    def _requires_image_context(self, questions) -> bool:
-        choice_types = {
-            QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
-            QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
-        }
-        for question in questions:
-            if question.q_type not in choice_types:
+    _CHOICE_IMAGE_TYPES = frozenset({
+        QuestionType.SINGLE_CHOICE, QuestionType.MULTIPLE_CHOICE,
+        QuestionType.LISTENING_CHOICE, QuestionType.VIDEO_CHOICE,
+    })
+    _HAS_REQUIRED_IMAGE_JS = """
+        const choiceEls = arguments[0] || [];
+        const okDim = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+            try {
+                const st = window.getComputedStyle && window.getComputedStyle(el);
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+            } catch (e) {}
+            const r = el.getBoundingClientRect();
+            return !!r && Number.isFinite(r.width) && Number.isFinite(r.height) && Math.min(r.width, r.height) >= 40;
+        };
+        return choiceEls.some(root => !!(root && root.querySelectorAll
+            && [...root.querySelectorAll('img[src], img[data-src]')].some(okDim)));
+    """
+
+    @staticmethod
+    def _img_dimensions(img) -> Optional[Tuple[float, float]]:
+        """读取图片元素宽高；无法读取有效数值尺寸时返回 None。"""
+        for attr in ('size', 'rect'):
+            try:
+                box = getattr(img, attr, None)
+            except Exception:
                 continue
-            elements = [getattr(question, 'element', None)]
-            elements.extend(option.element for option in question.options)
-            for element in elements:
-                if element is None:
-                    continue
-                try:
-                    if element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]'):
-                        return True
-                except Exception:
-                    continue
+            if isinstance(box, dict):
+                w, h = box.get('width'), box.get('height')
+                if (isinstance(w, (int, float)) and not isinstance(w, bool)
+                        and isinstance(h, (int, float)) and not isinstance(h, bool)
+                        and w == w and h == h and abs(w) < float('inf') and abs(h) < float('inf')):
+                    return (float(w), float(h))
+        return None
+
+    @staticmethod
+    def _image_context_key(questions) -> Tuple[Any, ...]:
+        return tuple(
+            (id(q), getattr(q, 'q_type', None), id(getattr(q, 'element', None)),
+             id(getattr(q, 'group', None)),
+             tuple(id(getattr(o, 'element', None)) for o in (getattr(q, 'options', None) or ())))
+            for q in questions
+        )
+
+    @classmethod
+    def _element_has_required_image(cls, element) -> bool:
+        try:
+            imgs = element.find_elements(By.CSS_SELECTOR, 'img[src], img[data-src]')
+        except Exception:
+            return False
+        if not imgs:
+            return False
+        if not isinstance(imgs, (list, tuple)):
+            return True
+        for img in imgs:
+            dims = cls._img_dimensions(img)
+            if dims is not None and min(dims[0], dims[1]) >= 40:
+                return True
         return False
 
+    def _inspect_required_image_context(self, questions) -> bool:
+        choice_els = []
+        seen_choice = set()
+        for q in (questions or ()):
+            if getattr(q, 'q_type', None) not in AISolver._CHOICE_IMAGE_TYPES:
+                continue
+            q_el = getattr(q, 'element', None)
+            opt_els = (getattr(o, 'element', None) for o in (getattr(q, 'options', None) or ()))
+            for el in (q_el, *opt_els):
+                if el is not None and id(el) not in seen_choice:
+                    seen_choice.add(id(el))
+                    choice_els.append(el)
+        if not choice_els:
+            return False
+
+        driver = getattr(self, 'driver', None)
+        if driver is not None and callable(getattr(driver, 'execute_script', None)):
+            try:
+                res = driver.execute_script(AISolver._HAS_REQUIRED_IMAGE_JS, choice_els)
+                if isinstance(res, bool):
+                    return res
+            except Exception as exc:
+                logger.debug("单次 JS 图像上下文检查失败，回退逐元素检查: %s", exc)
+
+        return any(AISolver._element_has_required_image(el) for el in choice_els)
+
+    def _requires_image_context(self, questions) -> bool:
+        questions = list(questions or ())
+        pending = getattr(self, '_pending_image_context', None)
+        if isinstance(pending, tuple) and len(pending) == 2:
+            self._pending_image_context = None
+            if pending[0] == AISolver._image_context_key(questions):
+                return bool(pending[1])
+        return AISolver._inspect_required_image_context(self, questions)
+
     def _question_screenshot(self, questions) -> Optional[bytes]:
-        if (not getattr(self.config, 'screenshot', False)
-                and not self._requires_image_context(questions)):
-            return None
+        questions = list(questions or ())
+        self._pending_image_context = None
+        if not getattr(self.config, 'screenshot', False):
+            required = AISolver._inspect_required_image_context(self, questions)
+            self._pending_image_context = (AISolver._image_context_key(questions), required)
+            if not required:
+                return None
         elements = []
+        seen_ids = set()
         for question in questions:
-            element = getattr(question, 'element', None)
-            if element is not None:
-                elements.append(element)
-            elements.extend(option.element for option in question.options
-                            if getattr(option, 'element', None) is not None)
-        elements = [element for element in elements if element is not None]
+            for el in (
+                getattr(question, 'group', None),
+                getattr(question, 'element', None),
+                *(getattr(option, 'element', None)
+                  for option in (getattr(question, 'options', None) or ())),
+            ):
+                if el is not None and id(el) not in seen_ids:
+                    seen_ids.add(id(el))
+                    elements.append(el)
         if not elements:
             return None
         try:
-            size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];")
-            self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
-                'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
-                'deviceScaleFactor': 1, 'mobile': False})
+            size = self.driver.execute_script("return [window.innerWidth, window.innerHeight];") or [0, 0]
+            metrics_overridden = int(size[0]) < 1400 or int(size[1]) < 1200
+            if metrics_overridden:
+                self.driver.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
+                    'width': max(1400, int(size[0])), 'height': max(1200, int(size[1])),
+                    'deviceScaleFactor': 1, 'mobile': False})
             try:
-                time.sleep(0.5)
+                if metrics_overridden:
+                    time.sleep(0.5)
                 self.driver.execute_script("""
                     const btn = [...document.querySelectorAll('button, span, div')].find(e => {
                         if (e.children.length || !e.getClientRects().length) return false;
@@ -14056,8 +17180,9 @@ class AISolver:
                 })
                 return base64.b64decode(shot.get('data') or '')
             finally:
-                self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
-                time.sleep(0.3)
+                if metrics_overridden:
+                    self.driver.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
+                    time.sleep(0.3)
         except Exception as exc:
             print(f"    题目截图失败: {str(exc)[:60]}")
             return None
@@ -14290,10 +17415,34 @@ class AISolver:
         resubmit_count = 0
         last_click_elapsed = 0.0
         grading_notified = False
+        grace_used = False
 
         while not self._should_stop():
             elapsed = time.time() - start
             if elapsed >= effective_timeout:
+                if not grace_used and not self._should_stop():
+                    try:
+                        if self._handle_confirm_dialog():
+                            dialog_kind = getattr(self, '_last_dialog_kind', None)
+                            if dialog_kind == 'validation_error':
+                                dialog_text = str(getattr(self, '_last_dialog_text', '') or '')[:80]
+                                print(f"   提交被页面拦截（{dialog_text}），保留任务为未完成")
+                                return False
+                            grace_used = True
+                            effective_timeout = elapsed + 8
+                            if dialog_kind == 'info_overlay':
+                                net_state = _read_submit_network_state(self.driver)
+                                no_req = net_state is None or (
+                                    net_state.get('reqCount', 0) == 0 and net_state.get('inFlight', 0) == 0
+                                )
+                                if no_req and resubmit_count < 2:
+                                    print("   已关闭提示遮罩，重新点击提交")
+                                    if self.executor.submit():
+                                        resubmit_count += 1
+                                        last_click_elapsed = elapsed
+                            continue
+                    except Exception:
+                        pass
                 break
             try:
                 self._last_dialog_kind = None
@@ -14531,7 +17680,7 @@ class UCampusBot:
         options.add_argument('--disable-blink-features=AutomationControlled')
         options.add_argument('--window-size=1600,1000')
         options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        if self.browser.key == 'edge':
+        if getattr(self.browser, 'key', '') == 'edge':
             try:
                 options.add_experimental_option('prefs', {'edge.sleeping_tabs.enabled': False})
             except Exception:
@@ -14590,7 +17739,20 @@ class UCampusBot:
             })
         except Exception as exc:
             logger.warning(f"录音注入脚本安装失败: {str(exc)[:100]}")
+        self._apply_background_keepalive(driver)
         return driver
+
+    @staticmethod
+    def _apply_background_keepalive(driver) -> None:
+        for cmd, params, label in (
+            ("Emulation.setFocusEmulationEnabled", {"enabled": True}, "焦点保活"),
+            ("Page.setWebLifecycleState", {"state": "active"}, "活跃生命周期"),
+            ("Page.addScriptToEvaluateOnNewDocument", {"source": BACKGROUND_GUARD_JS}, "后台可见性守卫"),
+        ):
+            try:
+                driver.execute_cdp_cmd(cmd, params)
+            except Exception as exc:
+                logger.debug(f"{label}设置跳过: {str(exc)[:100]}")
 
     def _create_driver(self):
         if self._driver_factory is not None:

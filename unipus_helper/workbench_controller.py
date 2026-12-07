@@ -15,19 +15,95 @@ from types import SimpleNamespace
 
 from .course_catalog import CourseCatalogMixin
 from .task_grading import selectable_task
+from .update_check import start_update_check
 
 
 def log_level(message):
     text = message.casefold()
     if any(word in text for word in ("失败", "异常", "错误", "阻断")) or re.search(r"\b(error|exception|traceback|fatal)\b", text):
         return "error"
-    if (any(word in text for word in ("警告", "重试", "超时", "跳过", "未找到", "未能", "没有找到", "请手动"))
+    if (any(word in text for word in ("警告", "重试", "超时", "跳过", "待上传", "手动上传", "未找到", "未能", "没有找到", "请手动"))
             or re.search(r"(未|没有).{0,6}(完成|成功|提交|就绪)", text)
             or re.search(r"\b(warning|warn|retry|timeout|skipped)\b", text)):
         return "warning"
     if any(word in text for word in ("成功", "完成", "就绪", "已提交")):
         return "success"
     return "info"
+
+MAX_API_ERROR_SUMMARY = 160
+
+_PARAM_FIELD_HINTS = (
+    "max_completion_tokens", "unsupported parameter", "not supported",
+    "unrecognized", "unknown parameter", "extra_forbidden",
+)
+_REGION_BLOCKED_HINTS = (
+    "unsupported_country_region_territory",
+    "country, region, or territory not supported",
+)
+_MODEL_MISSING_HINTS = (
+    "model_not_found", "does not exist", "not found", "unknown model",
+    "invalid model", "模型不存在",
+)
+
+
+def api_error_body(exc, limit=1024):
+    """读取并缓存异常响应体（首次读取后挂到 `exc.body`，供错误摘要复用）。"""
+    cached = getattr(exc, "body", "")
+    if isinstance(cached, str) and cached:
+        return cached
+    try:
+        raw = exc.read(limit)
+    except Exception:  # noqa: BLE001
+        return ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    body = str(raw or "")
+    try:
+        exc.body = body
+    except Exception:  # noqa: BLE001
+        pass
+    return body
+
+
+def api_error_message(payload):
+    """从错误 JSON 取 `error.message` / `message` / `detail` 文本。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("message", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return api_error_message(payload.get("error"))
+
+
+def api_error_summary(body, limit=MAX_API_ERROR_SUMMARY):
+    """压缩空白后的单行错误摘要（优先 JSON 里的 message，退回纯文本；HTML 错误页丢弃）。"""
+    text = ""
+    if body:
+        try:
+            text = api_error_message(json.loads(body))
+        except (TypeError, ValueError):
+            text = "" if str(body).lstrip().startswith("<") else str(body)
+    return " ".join(text.split())[:limit]
+
+
+def rejects_max_tokens_field(text):
+    """模型不支持 `max_tokens` 字段名（需改用 `max_completion_tokens`）。"""
+    lowered = str(text or "").casefold()
+    return "max_tokens" in lowered and any(hint in lowered for hint in _PARAM_FIELD_HINTS)
+
+
+def is_region_blocked_error(status, body):
+    """HTTP 403 + OpenAI 地区受限特征：网络/代理所在地区不受支持。"""
+    if int(status or 0) != 403:
+        return False
+    lowered = str(body or "").casefold()
+    return any(hint in lowered for hint in _REGION_BLOCKED_HINTS)
+
+
+def is_model_missing_error(body):
+    lowered = str(body or "").casefold()
+    return any(hint in lowered for hint in _MODEL_MISSING_HINTS)
 
 
 class WorkbenchController(CourseCatalogMixin):
@@ -57,6 +133,7 @@ class WorkbenchController(CourseCatalogMixin):
         self._api_status, self._api_ok, self._api_fail = (
             ("未检测", False, False) if self._has_ai_config() else ("未配置 API", False, False)
         )
+        self._update = {}
         self._log_worker = threading.Thread(target=self._collect_logs, daemon=True, name="workbench-logs")
         self._log_worker.start()
 
@@ -66,6 +143,20 @@ class WorkbenchController(CourseCatalogMixin):
         key = str(getattr(config, "api_key", "") or "").strip()
         model = str(getattr(config, "model", "") or "").strip()
         return bool(base and key and model)
+
+    def check_for_update(self):
+        """启动时后台检查新版本，只提示不自动更新；失败或关闭时静默。"""
+        config = getattr(self.bot, "config", None)
+        enabled = bool(getattr(config, "update_check", True))
+        current = str(self._globals.get("APP_VERSION", "") or "")
+        return start_update_check(current, enabled=enabled, logger=self.logger,
+                                  on_result=self._set_update_result)
+
+    def _set_update_result(self, result):
+        with self._lock:
+            self._update = {"available": True,
+                            "latestVersion": str(result.get("version", "")),
+                            "updateUrl": str(result.get("url", ""))}
 
     def test_api(self):
         with self._lock:
@@ -83,20 +174,29 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def _api_request(self, config):
+        """chat 探活：首次发 `max_tokens=1`，新版模型不支持该字段名时改用
+        `max_completion_tokens=16` 重试一次。"""
         base = str(getattr(config, "base_url", "") or "").rstrip("/")
-        payload = json.dumps({
-            "model": getattr(config, "model", "") or "",
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            base + "/chat/completions", data=payload, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + str(getattr(config, "api_key", "") or "")})
         started = time.monotonic()
-        with urllib.request.urlopen(request, timeout=15) as response:
-            response.read(64)
-        return (time.monotonic() - started) * 1000
+        for field, tokens in (("max_tokens", 1), ("max_completion_tokens", 16)):
+            payload = json.dumps({
+                "model": getattr(config, "model", "") or "",
+                "messages": [{"role": "user", "content": "ping"}],
+                field: tokens,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                base + "/chat/completions", data=payload, method="POST",
+                headers={"Content-Type": "application/json",
+                         "Authorization": "Bearer " + str(getattr(config, "api_key", "") or "")})
+            try:
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    response.read(64)
+                return (time.monotonic() - started) * 1000
+            except urllib.error.HTTPError as exc:
+                if (field == "max_tokens" and int(getattr(exc, "code", 0) or 0) == 400
+                        and rejects_max_tokens_field(api_error_body(exc))):
+                    continue
+                raise
 
     def _probe_api(self):
         try:
@@ -109,9 +209,18 @@ class WorkbenchController(CourseCatalogMixin):
                     elapsed = probe(config) if probe else 0
                     status, ok, fail = "接口正常 · %.1f s" % (elapsed / 1000), True, False
                 except urllib.error.HTTPError as exc:
-                    hidden = exc.code in (401, 403)
-                    status, ok, fail = ("API Key 无效 · %d" % exc.code if hidden
-                                        else "接口异常 · %d" % exc.code), False, True
+                    code = int(getattr(exc, "code", 0) or 0)
+                    body = api_error_body(exc)
+                    summary = api_error_summary(body)
+                    if is_region_blocked_error(code, body):
+                        status = "当前网络/代理地区不受支持 · %d" % code
+                    elif code in (401, 403):
+                        status = "API Key 无效 · %d" % code
+                    elif summary:
+                        status = "接口异常 · %d：%s" % (code, summary)
+                    else:
+                        status = "接口异常 · %d" % code
+                    ok, fail = False, True
                 except Exception as exc:  # noqa: BLE001
                     status, ok, fail = "接口连不上 · %s" % type(exc).__name__, False, True
             with self._lock:
@@ -173,12 +282,19 @@ class WorkbenchController(CourseCatalogMixin):
                       "scored": t.get("is_scored"), "score": t.get("score"),
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
+                      "uploadNotes": list(t.get("upload_notes") or []),
+                      "leaves": (t.get("_leaf_summary") or {}).get("leaves") or [],
+                      "leafSummary": {k: v for k, v in (t.get("_leaf_summary") or {}).items()
+                                      if k != "leaves"},
                       "selected": t["id"] in self._selected} for t in self._tasks]
             config = getattr(self.bot, "config", SimpleNamespace(username="", model=""))
             username = str(getattr(config, "username", ""))
             account = f"{username[:3]}••••{username[-4:]}" if len(username) > 7 else "已连接账号" if username else "未连接账号"
             return copy.deepcopy({
-                "version": self._globals.get("APP_VERSION", "3.9.19"),
+                "version": str(self._globals.get("APP_VERSION", "") or ""),
+                "updateAvailable": bool(self._update.get("available")),
+                "latestVersion": self._update.get("latestVersion", ""),
+                "updateUrl": self._update.get("updateUrl", ""),
                 "ready": self._ready, "busy": self._operation is not None, "operation": self._operation,
                 "status": self._status, "error": self._error,
                 "excludeUngraded": self._exclude_ungraded, "debug": bool(self._globals.get("DEBUG_MODE")),
@@ -269,7 +385,8 @@ class WorkbenchController(CourseCatalogMixin):
                     with self._lock:
                         selected = [t for t in self._tasks if t["id"] in self._selected]
                     self.solver.process_selected_tabs(
-                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped)
+                        selected, on_task_done=self._task_done, on_task_skipped=self._task_skipped,
+                        on_task_unconfirmed=self._task_unconfirmed)
                 else:
                     self.solver.processed_hashes.clear()
                     if not self.solver.solve_current_page() and not self.solver._should_stop():
@@ -305,10 +422,21 @@ class WorkbenchController(CourseCatalogMixin):
             self._completed += 1
         if task.get("skip_reason") == "record":
             self._add_log(f"已跳过（跟读/录音任务，保留未完成）：{task.get('l1_title', '')}", "warning")
+        elif task.get("skip_reason") == "upload":
+            self._add_log(f"待你手动上传（助手无法完成，已取消勾选）：{task.get('l1_title', '')}", "warning")
         elif task.get("skip_reason") == "no_ai":
             self._add_log(f"已跳过（未配置 AI 接口，保留未完成）：{task.get('l1_title', '')}", "warning")
         else:
             self._add_log(f"已跳过（无需作答）：{task.get('l1_title', '')}", "info")
+
+    def _task_unconfirmed(self, task):
+        with self._lock:
+            task["status"] = "unknown"
+            task["status_text"] = "待确认"
+            if task.get("id"):
+                self._selected.add(task["id"])
+        self._add_log(
+            f"未确认完成（平台叶子进度未全部达标，已重新勾选）：{task.get('l1_title', '')}", "warning")
 
     def stop(self):
         self._stop_requested.set()

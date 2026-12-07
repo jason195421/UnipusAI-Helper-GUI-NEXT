@@ -4,8 +4,10 @@ import time
 from collections import Counter
 from urllib.parse import parse_qs, urlsplit
 
-from .task_grading import (READ_GRADING_JS, assign_task_records, build_record_index,
-                           build_unit_names, grading_text, score_text)
+from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_leaves,
+                           build_leaf_index, build_record_index, build_unit_names,
+                           find_unlinked_study_records, format_unlinked_study_record_warnings,
+                           grading_text, score_text)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -125,6 +127,8 @@ def select_course_unit(driver, target, stop_requested=None,
                 signature: headers.join('|') + '\\n' + taskSig};
     """
     before = driver.execute_script(state_script, target)
+    if not isinstance(before, dict):
+        before = {}
     previous = driver.find_elements(By.CSS_SELECTOR, CourseCatalogMixin.TASK_ITEM_SELECTOR)
     driver.execute_script("arguments[0].click();", target)
 
@@ -137,10 +141,13 @@ def select_course_unit(driver, target, stop_requested=None,
             raise TimeoutException('单元切换已停止')
         state = driver.execute_script(state_script, target)
         last_state = state
-        if not state['active'] or not state['ready']:
+        if not isinstance(state, dict):
             stable_since = None
             return False
-        if before['active'] or state['linked'] or state['signature'] != before['signature']:
+        if not state.get('active') or not state.get('ready'):
+            stable_since = None
+            return False
+        if before.get('active') or state.get('linked') or state.get('signature') != before.get('signature'):
             return True
         all_gone = True
         for element in previous:
@@ -449,6 +456,7 @@ class CourseCatalogMixin:
                 unit_display, unit_is_preview = self._resolve_unit_display(
                     info, duplicate_label=duplicate_label
                 )
+                unit_task_start = len(tabs)
                 tasks = self.driver.execute_script(self.READ_TASKS_JS) or []
                 elements = self.driver.find_elements(self.By.CSS_SELECTOR, self.TASK_ITEM_SELECTOR)
                 for task in tasks:
@@ -490,6 +498,16 @@ class CourseCatalogMixin:
                         "_name_occurrence": occurrence,
                         "_directory_url": directory_url,
                     })
+                visible_candidates = len(tasks) if isinstance(tasks, (list, tuple)) else 0
+                hidden_candidates = max(0, len(elements) - visible_candidates)
+                scan_message = (
+                    f"单元 {unit_display}：扫描到 {len(tabs) - unit_task_start} 个任务"
+                    f"（候选元素 {len(elements)} 个，"
+                    f"因 getClientRects()=0 跳过 {hidden_candidates} 个）"
+                )
+                self.gui_log_queue.put(scan_message)
+                if self.logger:
+                    self.logger.info(scan_message)
 
             if current_unit_only:
                 info = active_info or {
@@ -524,7 +542,9 @@ class CourseCatalogMixin:
 
     def _enrich_task_grading(self, tabs):
         index = {}
+        leaf_index = {}
         unit_names = {}
+        units = []
         try:
             route = urlsplit(self.driver.current_url)
             resource = re.fullmatch(r'/app/cmgt/resource-detail/(\d+)/?', route.path)
@@ -534,12 +554,20 @@ class CourseCatalogMixin:
                 result = self.driver.execute_async_script(READ_GRADING_JS, resource.group(1), unit_ids) or {}
                 units = result.get('units') or []
                 index = build_record_index(units)
+                leaf_index = build_leaf_index(units)
                 unit_names = build_unit_names(units)
         except Exception:
             self.gui_log_queue.put('学习记录计分标记读取失败，保留任务并标记为计分未知')
         before_status_texts = [t.get('status_text', '') for t in tabs]
         before_unit_labels = [t.get('unit_label', '') for t in tabs]
         assign_task_records(tabs, index)
+        attach_task_leaves(tabs, leaf_index)
+        leaf_rows = sum(1 for t in tabs if t.get('_leaf_nodes'))
+        empty_rows = sum(1 for t in tabs if t.get('_leaf_nodes') == [])
+        unmapped = sum(1 for t in tabs if t.get('_leaf_nodes') is None)
+        if leaf_index:
+            self.gui_log_queue.put(
+                f'叶子映射：{leaf_rows} 个任务行有子任务点，{empty_rows} 个无叶子，{unmapped} 个未匹配')
         for tab, old_status_text, old_unit_label in zip(tabs, before_status_texts, before_unit_labels):
             raw_unit_label = tab.get('unit_label', '')
             if (raw_unit_label.startswith('预备单元 · ')
@@ -575,6 +603,9 @@ class CourseCatalogMixin:
             + ('；未知任务不会被排除，请按需检查学习记录' if unknown else ''))
         if graded:
             self.gui_log_queue.put(f'学习记录里已有 {graded} 个任务带分数')
+        for warning in format_unlinked_study_record_warnings(
+                find_unlinked_study_records(units, tabs, unit_names)):
+            self.gui_log_queue.put(warning)
 
     @staticmethod
     def _format_task_display(compulsory, unit_name, section, name, status_text):

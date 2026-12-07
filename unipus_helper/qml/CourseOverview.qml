@@ -4,10 +4,11 @@ import QtQuick.Layouts
 Rectangle {
     id: overview
     property var counts: ({ all: 0, done: 0, pending: 0 })
+    property var leafCounts: ({ done: 0, pending: 0, total: 0, excluded: 0 })
     readonly property real completion: counts.all > 0 ? counts.done / counts.all : 0
     property bool compact: false
     color: Theme.surface; radius: Theme.radiusMd; border.color: Theme.line
-    implicitHeight: compact ? 72 : 88
+    implicitHeight: (compact ? 72 : 88) + (leafCounts.total > 0 ? 18 : 0)
     RowLayout {
         anchors.fill: parent; anchors.leftMargin: overview.compact ? 16 : 24; anchors.rightMargin: overview.compact ? 16 : 24
         spacing: overview.compact ? 16 : 24
@@ -44,6 +45,19 @@ Rectangle {
                 UiText { objectName: "overview_progress"; text: (overview.completion * 100).toFixed(1) + "%"; color: Theme.accent; font.pixelSize: 15; font.weight: Font.DemiBold; font.features: { "tnum": 1 } }
             }
             ProgressTrack { objectName: "courseProgress"; Layout.fillWidth: true; value: overview.completion; implicitHeight: 8 }
+            UiText {
+                objectName: "overview_leaves"
+                visible: overview.leafCounts.total > 0
+                text: "叶子已完成 " + overview.leafCounts.done
+                      + " · 未确认 " + overview.leafCounts.pending
+                      + (overview.leafCounts.excluded > 0
+                         ? " · 不可自动化未计入 " + overview.leafCounts.excluded : "")
+                color: overview.leafCounts.pending > 0 ? Theme.warning : Theme.muted
+                font.pixelSize: 12
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                elide: Text.ElideRight
+            }
         }
     }
 }
