@@ -48,3 +48,5 @@ installer/*.dmg
 # 本地分析文档，不进版本库
 docs/answer-api.md
 AGENTS.md
+# Rust build output
+rust/target/

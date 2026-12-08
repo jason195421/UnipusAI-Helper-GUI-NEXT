@@ -1,0 +1,10 @@
+[package]
+name = "unipus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line frontend for the Rust port of UnipusAI-Helper"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+unipus-core = { path = "../unipus-core" }

@@ -1,0 +1,21 @@
+[package]
+name = "unipus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust port of UnipusAI-Helper's deterministic business logic"
+
+[lib]
+name = "unipus_core"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+fancy-regex = "0.13"
+hmac = "0.12"
+percent-encoding = "2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+url = "2"

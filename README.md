@@ -75,6 +75,18 @@ UnipusAI-Helper/
 └── config-backups/            # 本地配置备份（不提交）
 ```
 
+### Rust 核心层（实验性）
+
+`rust/` 是确定性业务逻辑的 Rust 实现，覆盖配置规范化、目标正确率控制、官方答案接口（JWT / AES / 缓存）、任务计分索引、录音跳过策略、版本比较、文本匹配与内置运行时路径。Python 侧保留原有 GUI、Selenium、Whisper 与 Android 外壳；`unipus_helper/rust_core.py` 提供可选 ctypes 桥接，默认不启用。
+
+```bash
+cargo build --manifest-path rust/Cargo.toml
+cargo test --manifest-path rust/Cargo.toml
+python scripts/verify_rust_parity.py   # 对比 Rust 与 Python 的纯函数输出
+```
+
+`unipus-cli call <command> '<json-args>'` 可直接调用核心命令；`unipus-cli answer-api --url ...` 提供与 Python 版一致的无界面答案查询流程。
+
 ## 使用方法
 
 **方式一：下载安装包（推荐，无需 Python 环境）**
