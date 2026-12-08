@@ -4,6 +4,7 @@ import queue
 import threading
 import unittest
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 from unittest.mock import MagicMock, patch
 
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchElementException, TimeoutException
@@ -1280,7 +1281,8 @@ class PublishTaskNavigationTests(QuietTests):
 
     class _Driver:
         def __init__(self, rows, url, marker=False, body_name=None,
-                     content=False, player=False, intro_video=False):
+                     content=False, player=False, intro_video=False,
+                     legacy_selector=None, legacy_visible=True):
             self.rows = rows
             self.current_url = url
             self.marker = marker
@@ -1288,6 +1290,8 @@ class PublishTaskNavigationTests(QuietTests):
             self.content = content
             self.player = player
             self.intro_video = intro_video
+            self.legacy_selector = legacy_selector
+            self.legacy_visible = legacy_visible
             self.calls = []
 
         def find_elements(self, _by, _value):
@@ -1299,6 +1303,13 @@ class PublishTaskNavigationTests(QuietTests):
                 name = args[0] if args else ''
                 if self.marker or self.content:
                     return True
+                if self.legacy_selector:
+                    route = urlsplit(self.current_url)
+                    return (self.legacy_visible
+                            and route.hostname == 'ucontent.unipus.cn'
+                            and route.fragment.startswith('/course-v2:')
+                            and '/courseware/' in route.fragment
+                            and self.legacy_selector in script)
                 if self.player:
                     return (not name) or bool(
                         self.body_name and name == self.body_name)
@@ -1348,8 +1359,64 @@ class PublishTaskNavigationTests(QuietTests):
             self.assertTrue(m.AISolver._wait_task_page_opened(
                 solver, 'https://example.test/directory'))
 
+    def test_wait_task_page_opened_detects_legacy_v2_content(self):
+        home = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/123'
+        task_url = ('https://ucontent.unipus.cn/_explorationpc_default/pc.html'
+                    '#/course-v2:book/courseware/456')
+        for selector in ('.layoutBody-container', '.layout-reply-container',
+                         '.reply-wrap', '.question-common-abs-reply',
+                         '.p-oral-aloud', '.question-video-dub-pc'):
+            with self.subTest(selector=selector):
+                driver = self._Driver([], task_url, legacy_selector=selector)
+                solver = self._solver(driver)
+                with patch.object(m.PublishPlayer, 'find_frame', return_value=None):
+                    self.assertTrue(m.AISolver._wait_task_page_opened(
+                        solver, home, task_name='Warming up'))
+
+    def test_wait_task_page_opened_detects_hash_route_change_with_content(self):
+        base = 'https://ucontent.unipus.cn/_explorationpc_default/pc.html'
+        home = base + '#/course-v2:book/courseware/directory'
+        task_url = base + '#/course-v2:book/courseware/task'
+        driver = self._Driver([], task_url, legacy_selector='.layoutBody-container')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None):
+            self.assertTrue(m.AISolver._wait_task_page_opened(
+                solver, home, task_name='Warming up'))
+
+    def test_wait_task_page_opened_rejects_hash_route_without_content(self):
+        base = 'https://ucontent.unipus.cn/_explorationpc_default/pc.html'
+        home = base + '#/course-v2:book/courseware/directory'
+        driver = self._Driver([], base + '#/course-v2:book/courseware/task')
+        solver = self._solver(driver)
+        with patch.object(m.PublishPlayer, 'find_frame', return_value=None), \
+                patch.object(m.time, 'monotonic', side_effect=[0.0, 0.0, 100.0]):
+            self.assertFalse(m.AISolver._wait_task_page_opened(
+                solver, home, task_name='Warming up'))
+
+    def test_wait_task_page_opened_rejects_hidden_or_wrong_route_legacy_content(self):
+        home = 'https://ucloud.unipus.cn/app/cmgt/resource-detail/123'
+        urls = (
+            ('https://ucontent.unipus.cn/_explorationpc_default/pc.html'
+             '#/course-v2:book/courseware/task', False),
+            ('https://ucontent.unipus.cn/_explorationpc_default/pc.html'
+             '#/course-v2:book/overview/task', True),
+            ('https://example.test/_explorationpc_default/pc.html'
+             '#/course-v2:book/courseware/task', True),
+            ('https://uai.unipus.cn/sso/index.html?service=ucloud', True),
+        )
+        for url, visible in urls:
+            with self.subTest(url=url, visible=visible):
+                driver = self._Driver([], url,
+                                      legacy_selector='.layoutBody-container',
+                                      legacy_visible=visible)
+                solver = self._solver(driver)
+                with patch.object(m.PublishPlayer, 'find_frame', return_value=None), \
+                        patch.object(m.time, 'monotonic', side_effect=[0.0, 0.0, 100.0]):
+                    self.assertFalse(m.AISolver._wait_task_page_opened(
+                        solver, home, task_name='Warming up'))
+
     def test_wait_task_page_opened_returns_false_on_unchanged_directory(self):
-        driver = self._Driver([], 'https://example.test/directory')
+        driver = self._Driver([], 'https://example.test/directory', marker=True)
         solver = self._solver(driver)
         with patch.object(m.PublishPlayer, 'find_frame', return_value=None), \
                 patch.object(m.time, 'monotonic', side_effect=[0.0, 0.0, 100.0]):
@@ -1391,7 +1458,7 @@ class PublishTaskNavigationTests(QuietTests):
 
     def test_task_page_marker_rejects_bare_media_and_body_text(self):
         script = m.AISolver.TASK_PAGE_MARKER_JS
-        self.assertNotIn('audio, video', script)
+        self.assertNotIn("document.querySelector('audio, video')", script)
         self.assertIn('.video-js', script)
         self.assertIn('data-question-id', script)
 

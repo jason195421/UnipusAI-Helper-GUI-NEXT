@@ -12124,7 +12124,7 @@ class AISolver:
             return round(float(value), 1)
         return None
 
-    # 任务页标记：只认题面/题组容器、阅读正文容器或实际播放器，
+    # 任务页标记：只认新旧版题面/正文容器或实际播放器，
     # 不能把过渡页里的裸 <audio>/<video> 或正文任意位置出现的标题当成任务页。
     TASK_PAGE_MARKER_JS = """
         const name = (arguments[0] || '').trim();
@@ -12134,6 +12134,26 @@ class AISolver:
         }
         if (document.querySelector('.editor-content')) {
             return true;
+        }
+        if (location.hostname === 'ucontent.unipus.cn' &&
+                /^#[/]course-v2:[^/]+[/]courseware[/]/.test(location.hash)) {
+            const legacy = document.querySelectorAll(
+                '.layoutBody-container, .layout-reply-container, .reply-wrap, '
+                + '.question-common-abs-reply, .p-oral-aloud, .question-video-dub-pc');
+            const loaded = el => {
+                if (!el.getClientRects().length || el.closest('[aria-busy="true"]') ||
+                        el.querySelector('.ant-spin-spinning, [aria-busy="true"]')) {
+                    return false;
+                }
+                const text = (el.innerText || '').trim();
+                if (/^(?:正在)?加载中[.。…]*$|^loading[.。…]*$/i.test(text)) {
+                    return false;
+                }
+                return !!text || !!el.querySelector('img, audio, video, input, textarea');
+            };
+            if (Array.from(legacy).some(loaded)) {
+                return true;
+            }
         }
         const players = document.querySelectorAll(
             '.video-js, .video-box, .question-video-player');
@@ -12161,11 +12181,11 @@ class AISolver:
     def _wait_task_page_opened(self, course_home_url: str, timeout: float = 12.0,
                                task_name: str = '') -> bool:
         """等待任务页真正打开；仅 URL 离开目录可能是登录页/错误页，需有任务或播放器标记。"""
-        home = (course_home_url or '').split('#')[0].rstrip('/')
+        home = (course_home_url or '').rstrip('/')
         deadline = time.monotonic() + timeout
         while not self._should_stop() and time.monotonic() < deadline:
             try:
-                url = (self.driver.current_url or '').split('#')[0].rstrip('/')
+                url = (self.driver.current_url or '').rstrip('/')
             except Exception:
                 url = ''
             if url and home and url != home and self._task_page_has_marker(task_name):
