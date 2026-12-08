@@ -29,6 +29,20 @@ _RANGE_PATTERN = re.compile(
 _ANSWER_LABEL_PATTERN = r"(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)"
 _NUMBER_PREFIX_PATTERN = r"(?:空\s*)?\d+\s*[.、:：\)\]]|Blank\s*\d+\s*[.、:：\)\]]"
 
+_TF_DELIM_EN = r"(?=$|[\s,.;:：，。、!！)）\]（(—\-])"
+_TF_DELIM_ZH = r"(?=$|[，。、；：,.;:!?！？)）\]（(—\-])"
+_TF_LABELED_RE = re.compile(r"(?:^|\n)\s*(?:答案|Answer)\s*[：:]\s*(.+)", re.I)
+_TF_INDEX_PREFIX_RE = re.compile(r"^(?:[\(\（]\s*\d+\s*[\)\）]|\d+\s*[.、:：)）\]])\s*")
+_TF_WHITESPACE_RE = re.compile(r"\s+")
+_TF_LEADING_EN_RE = re.compile(r"^(TRUE|FALSE|T|F)" + _TF_DELIM_EN)
+_TF_LEADING_NEG_RE = re.compile(r"^(?:不|非|并非|未|没|没有|不是)\s*(?:完全)?\s*(?:正确|对|是|真)")
+_TF_LEADING_FALSE_RE = re.compile(r"^(?:错误|错|否|×|不对|假)" + _TF_DELIM_ZH)
+_TF_LEADING_TRUE_RE = re.compile(r"^(?:正确|对|是|√|真)" + _TF_DELIM_ZH)
+_TF_NEG_ANYWHERE_RE = re.compile(r"(?:不|非|并非|未|没|没有|不是)\s*(?:完全)?\s*(?:正确|对|是|真)")
+_TF_NEG_EN_RE = re.compile(r"\b(?:NOT\s*[-_]?\s*(?:TRUE|T)|ISN['’]?T\s+TRUE|UNTRUE|INCORRECT|FALSE)\b")
+_TF_NUM_PREFIX_RE = re.compile(r"^[\d\s.、):：\]]+")
+_TF_WORD_RE = re.compile(r"(?<![A-Z])(TRUE|FALSE|T|F)(?![A-Z])")
+
 
 def _fmt_number(value: float) -> str:
     rounded = round(float(value), 2)
@@ -113,41 +127,35 @@ def _normalize_tf(answer: str) -> str:
     raw = _INVISIBLE_OR_CTRL_RE.sub("", str(answer or "")).strip()
     if not raw:
         return ""
-    labeled_matches = list(re.finditer(r"(?:^|\n)\s*(?:答案|Answer)\s*[：:]\s*(.+)", raw, re.I))
+    labeled_matches = list(_TF_LABELED_RE.finditer(raw))
     if labeled_matches:
         raw = labeled_matches[-1].group(1).strip()
-    stripped = re.sub(r"^(?:[\(\（]\s*\d+\s*[\)\）]|\d+\s*[.、:：)）\]])\s*", "", raw).strip()
-    compact = re.sub(r"\s+", "", stripped)
+    stripped = _TF_INDEX_PREFIX_RE.sub("", raw).strip()
+    compact = _TF_WHITESPACE_RE.sub("", stripped)
     upper = stripped.upper()
 
     # 优先处理开头明确给出的判断结论（如 "True (not false)"、"正确（非错误）"），避免被后续解释括号里的否定词干扰
-    leading_en = re.match(r"^(TRUE|FALSE|T|F)(?=$|[\s,.;:：，。、!！)）\]（(—\-])", upper)
+    leading_en = _TF_LEADING_EN_RE.match(upper)
     if leading_en:
         return "T" if leading_en.group(1) in ("TRUE", "T") else "F"
-    if (
-        re.match(r"^(?:不|非|并非|未|没|没有|不是)\s*(?:完全)?\s*(?:正确|对|是|真)", compact)
-        or re.match(r"^(?:错误|错|否|×|不对|假)(?=$|[，。、；：,.;:!?！？)）\]（(—\-])", compact)
-    ):
+    if _TF_LEADING_NEG_RE.match(compact) or _TF_LEADING_FALSE_RE.match(compact):
         return "F"
-    if re.match(r"^(?:正确|对|是|√|真)(?=$|[，。、；：,.;:!?！？)）\]（(—\-])", compact):
+    if _TF_LEADING_TRUE_RE.match(compact):
         return "T"
 
     # 整句回答先判断否定形式，避免「不正确」「NOT TRUE」被正向关键词误判为 T
     if (
-        re.search(r"(?:不|非|并非|未|没|没有|不是)\s*(?:完全)?\s*(?:正确|对|是|真)", compact)
+        _TF_NEG_ANYWHERE_RE.search(compact)
         or "错误" in compact
         or compact.rstrip("。.") in ("错", "否", "×", "不对", "假", "不是")
-        or re.search(
-            r"\b(?:NOT\s*[-_]?\s*(?:TRUE|T)|ISN['’]?T\s+TRUE|UNTRUE|INCORRECT|FALSE)\b",
-            upper,
-        )
+        or _TF_NEG_EN_RE.search(upper)
     ):
         return "F"
     if "正确" in compact or compact.rstrip("。.") in ("对", "是", "√", "真"):
         return "T"
 
-    text = re.sub(r"^[\d\s.、):：\]]+", "", upper)
-    match = re.search(r"(?<![A-Z])(TRUE|FALSE|T|F)(?![A-Z])", text)
+    text = _TF_NUM_PREFIX_RE.sub("", upper)
+    match = _TF_WORD_RE.search(text)
     if not match:
         return ""
     return "T" if match.group(1) in ("TRUE", "T") else "F"

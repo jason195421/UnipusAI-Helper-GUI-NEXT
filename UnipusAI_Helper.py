@@ -719,10 +719,17 @@ def blank_cjk_hints(q: "Question") -> List[str]:
     return hints if len(hints) == count else []
 
 
+_VOCAB_PAREN_RE = re.compile(r'[（(].*?[)）]')
+_VOCAB_PUNCT_RE = re.compile(r'[\s，,。.；;、:：!！?？\'"“”‘’…—-]+')
+_VOCAB_SPACES_RE = re.compile(r'\s+')
+_VOCAB_AUDIO_EXT_RE = re.compile(r'\.(wav|mp3|m4a|ogg|flac)$', re.I)
+_LATIN_WORD_RE = re.compile(r'[A-Za-z]{2}')
+
+
 def _normalize_vocab_key(text: str) -> str:
     value = (text or '').strip()
-    value = re.sub(r'[（(].*?[)）]', '', value)
-    value = re.sub(r'[\s，,。.；;、:：!！?？\'"“”‘’…—-]+', '', value)
+    value = _VOCAB_PAREN_RE.sub('', value)
+    value = _VOCAB_PUNCT_RE.sub('', value)
     return value.lower()
 
 
@@ -751,12 +758,12 @@ class VocabularyStore:
         return added
 
     def add(self, en: str, zh: str) -> bool:
-        en = re.sub(r'\s+', ' ', (en or '')).strip(' .;:-')
-        en = re.sub(r'\.(wav|mp3|m4a|ogg|flac)$', '', en, flags=re.I).strip()
-        zh = re.sub(r'\s+', ' ', (zh or '')).strip(' .;:-')
+        en = _VOCAB_SPACES_RE.sub(' ', (en or '')).strip(' .;:-')
+        en = _VOCAB_AUDIO_EXT_RE.sub('', en).strip()
+        zh = _VOCAB_SPACES_RE.sub(' ', (zh or '')).strip(' .;:-')
         if not en or not zh:
             return False
-        if not re.search(r'[A-Za-z]{2}', en) or not CJK_CHAR_PATTERN.search(zh):
+        if not _LATIN_WORD_RE.search(en) or not CJK_CHAR_PATTERN.search(zh):
             return False
         if len(en) > 80 or len(zh) > 40:
             return False
@@ -808,8 +815,9 @@ def _similarity(left: str, right: str) -> float:
         return 0.0
     if left == right:
         return 1.0
-    common = len(set(left) & set(right))
-    base = max(len(set(left)), len(set(right))) or 1
+    left_chars, right_chars = set(left), set(right)
+    common = len(left_chars & right_chars)
+    base = max(len(left_chars), len(right_chars)) or 1
     return common / base * 0.9
 
 
@@ -5595,6 +5603,21 @@ class AnswerExecutor:
     ANSWER_LABEL_PATTERN = r'(?:My voice文字作答|简答题|选词/选择填空|填空题|答案|选词填空|翻译|Answer)'
     NUMBER_PREFIX_PATTERN = r'(?:空\s*)?\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])|Blank\s*\d+\s*(?:\.(?!\d)|:(?!\d)|[、：\)\]])'
 
+    _TOKEN_RE = re.compile(
+        r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：\)\]])', re.I
+    )
+    _LINE_TOKEN_RE = re.compile(
+        r'^[ \t]*(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d)|:(?!\d)|[、：\)\]])',
+        re.I | re.M,
+    )
+    _TRAILING_VALUE_RE = re.compile(r'[\s,，;；]+$')
+    _NUMBERED_MAP_MARKER_RE = re.compile(
+        r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：)）])'
+    )
+    _NUMBERED_LINE_CLEAN_RE = re.compile(
+        r'^\s*(?:空\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：)）])\s*'
+    )
+
     def __init__(self, driver, tts: Optional["TTSEngine"] = None, stop_requested=None):
         self.driver = driver
         self.tts = tts
@@ -7295,9 +7318,7 @@ class AnswerExecutor:
         text = re.sub(
             rf'^{AnswerExecutor.ANSWER_LABEL_PATTERN}\s*[：:]\s*', '', text.strip(), flags=re.I
         )
-        token_re = re.compile(
-            r'(?<![\d.])(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：\)\]])', re.I
-        )
+        token_re = AnswerExecutor._TOKEN_RE
 
         def _collect(tokens: List[Tuple[int, int, int, bool]], require_unambiguous: bool = False) -> List[str]:
             if not tokens:
@@ -7318,7 +7339,7 @@ class AnswerExecutor:
             for number in range(1, expected_count + 1):
                 start = chosen[number][2]
                 end = chosen[number + 1][1] if number < expected_count else len(text)
-                value = re.sub(r'[\s,，;；]+$', '', text[start:end].strip())
+                value = AnswerExecutor._TRAILING_VALUE_RE.sub('', text[start:end].strip())
                 if not value:
                     return []
                 result.append(value)
@@ -7329,10 +7350,7 @@ class AnswerExecutor:
         if result:
             return result
 
-        line_token_re = re.compile(
-            r'^[ \t]*(?:(?:空|Blank)\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d)|:(?!\d)|[、：\)\]])',
-            re.I | re.M,
-        )
+        line_token_re = AnswerExecutor._LINE_TOKEN_RE
         line_tokens: List[Tuple[int, int, int, bool]] = []
         for m in line_token_re.finditer(text):
             after = text[m.end():]
@@ -12522,8 +12540,7 @@ class AISolver:
         result: Dict[int, str] = {}
         if not (text or '').strip():
             return result
-        marker = re.compile(r'(?:^|[\s,;，；])(?:空\s*)?(\d{1,2})\s*(?:\.(?!\d)|\.(?=\d+\.\d)|:(?!\d)|[、：)）])')
-        matches = list(marker.finditer(text))
+        matches = list(AnswerExecutor._NUMBERED_MAP_MARKER_RE.finditer(text))
         for i, match in enumerate(matches):
             end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
             value = text[match.end():end].strip().strip(' .,;，。；')
@@ -12531,7 +12548,7 @@ class AISolver:
                 result.setdefault(int(match.group(1)), value)
         if not result:
             for line in (text or '').splitlines():
-                cleaned = re.sub(r'^\s*(?:空\s*)?\d{1,2}\s*(?:\.(?!\d)|:(?!\d)|[、：)）])\s*', '', line)
+                cleaned = AnswerExecutor._NUMBERED_LINE_CLEAN_RE.sub('', line)
                 cleaned = cleaned.strip().strip(' .,;，。；')
                 if cleaned:
                     result[len(result) + 1] = cleaned
