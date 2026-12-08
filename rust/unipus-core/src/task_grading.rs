@@ -295,11 +295,11 @@ fn task_keys(tasks: &[Value]) -> Vec<TaskKey> {
     tasks
         .iter()
         .map(|task| {
-            let map = object(task).cloned().unwrap_or_default();
-            let unit_id = map.get("_unit_id").map(as_text).unwrap_or_default();
-            let section = map.get("section").map(as_text).unwrap_or_default();
-            let name = map.get("l1_title").map(as_text).unwrap_or_default();
-            task_key(Some(&unit_id), &section, &name)
+            let map = object(task);
+            let unit_id = map.and_then(|m| m.get("_unit_id")).map(as_text).unwrap_or_default();
+            let section = map.and_then(|m| m.get("section")).map(as_text).unwrap_or_default();
+            let name = map.and_then(|m| m.get("l1_title")).map(as_text).unwrap_or_default();
+            (unit_id, path(&section), clean(&name))
         })
         .collect()
 }

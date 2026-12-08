@@ -1,9 +1,10 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use unipus_core::answer_api::{
     self, child_answers, default_cache_path, fetch_answers, AnswerCache, GetClient, HttpResponse,
 };
@@ -12,6 +13,20 @@ use unipus_core::{dispatch_json, json_util::as_text};
 const DEFAULT_TIMEOUT: f64 = 30.0;
 
 static REQUEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempBody(PathBuf);
+
+impl TempBody {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.0).map_err(|e| format!("无法读取 curl 响应: {e}"))
+    }
+}
+
+impl Drop for TempBody {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// HTTP client for the CLI. Delegating transport to `curl` keeps the Rust
 /// core free of C toolchain dependencies while preserving the no-redirect,
@@ -26,18 +41,18 @@ impl GetClient for CurlClient {
         timeout: f64,
     ) -> Result<HttpResponse, String> {
         let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = std::env::temp_dir().join(format!(
+        let temp = TempBody(std::env::temp_dir().join(format!(
             "unipus-rust-{}-{}-{}.body",
             std::process::id(),
             counter,
             url.len()
-        ));
+        )));
         let mut args: Vec<String> = vec![
             "-sS".into(),
             "--max-time".into(),
             timeout.to_string(),
             "-o".into(),
-            temp.to_string_lossy().to_string(),
+            temp.0.to_string_lossy().to_string(),
             "-w".into(),
             "%{http_code}".into(),
         ];
@@ -48,15 +63,13 @@ impl GetClient for CurlClient {
         args.push(url.to_string());
         let output = Command::new("curl").args(&args).output().map_err(|e| e.to_string())?;
         if !output.status.success() {
-            let _ = fs::remove_file(&temp);
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
         let status = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse::<u16>()
             .map_err(|_| format!("curl returned invalid status: {}", String::from_utf8_lossy(&output.stdout)))?;
-        let body = fs::read(&temp).unwrap_or_default();
-        let _ = fs::remove_file(&temp);
+        let body = temp.read()?;
         Ok(HttpResponse { status, body })
     }
 }
@@ -149,7 +162,14 @@ fn run_call(args: &[String]) -> i32 {
     }
     let command = &args[0];
     let raw_args = &args[1];
-    let payload = json!({"command": command, "args": serde_json::from_str::<Value>(raw_args).unwrap_or(Value::Object(Map::new()))});
+    let parsed_args = match serde_json::from_str::<Value>(raw_args) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("JSON 参数格式错误: {error}");
+            return 2;
+        }
+    };
+    let payload = json!({"command": command, "args": parsed_args});
     println!("{}", dispatch_json(&payload.to_string()));
     0
 }
@@ -306,4 +326,30 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_rejects_malformed_json() {
+        assert_eq!(run_call(&["accuracy.normalize_tf".into(), "{broken".into()]), 2);
+    }
+
+    #[test]
+    fn temp_body_reports_read_errors_and_cleans_up() {
+        let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "unipus-rust-test-{}-{}.body",
+            std::process::id(),
+            counter
+        ));
+        let temp = TempBody(path.clone());
+        assert!(temp.read().is_err());
+        fs::write(&path, b"response").unwrap();
+        assert_eq!(temp.read().unwrap(), b"response");
+        drop(temp);
+        assert!(!path.exists());
+    }
 }

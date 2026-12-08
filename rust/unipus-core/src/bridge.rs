@@ -25,8 +25,8 @@ fn arg_text(args: &JsonMap, name: &str) -> String {
     arg(args, name).map(as_text).unwrap_or_default()
 }
 
-fn arg_array(args: &JsonMap, name: &str) -> Vec<Value> {
-    arg(args, name).and_then(|v| v.as_array()).cloned().unwrap_or_default()
+fn arg_array<'a>(args: &'a JsonMap, name: &str) -> &'a [Value] {
+    arg(args, name).and_then(|v| v.as_array()).map_or(&[], Vec::as_slice)
 }
 
 fn arg_strings(args: &JsonMap, name: &str) -> Vec<String> {
@@ -47,7 +47,7 @@ fn with_error(message: impl Into<String>) -> Value {
     Value::Object(map)
 }
 
-fn json_map_to_leaf_rows(values: Vec<Value>) -> Vec<JsonMap> {
+fn json_map_to_leaf_rows(values: &[Value]) -> Vec<JsonMap> {
     values.iter().filter_map(|v| object(v).cloned()).collect()
 }
 
@@ -61,22 +61,22 @@ fn key_to_value(key: &TaskKey) -> Value {
 
 fn record_index_from_args(args: &JsonMap) -> std::collections::HashMap<TaskKey, Option<Value>> {
     let units = arg_array(args, "units");
-    task_grading::build_record_index(&units)
+    task_grading::build_record_index(units)
 }
 
 fn grading_index_from_args(args: &JsonMap) -> std::collections::HashMap<TaskKey, Value> {
     let units = arg_array(args, "units");
-    task_grading::build_grading_index(&units)
+    task_grading::build_grading_index(units)
 }
 
 fn leaf_index_from_args(args: &JsonMap) -> std::collections::HashMap<TaskKey, Option<Vec<JsonMap>>> {
     let units = arg_array(args, "units");
-    task_grading::build_leaf_index(&units)
+    task_grading::build_leaf_index(units)
 }
 
-fn fresh_progress(args: &JsonMap) -> Option<JsonMap> {
+fn fresh_progress(args: &JsonMap) -> Option<&JsonMap> {
     let value = arg(args, "fresh_progress")?;
-    object(value).map(|m| m.clone())
+    object(value)
 }
 
 fn cache_from_args(args: &JsonMap) -> AnswerCache {
@@ -231,7 +231,7 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
         "answer_api.flatten_items" => {
             let items = arg_array(args, "items");
             with_ok(Value::Array(
-                answer_api::flatten_items(&items)
+                answer_api::flatten_items(items)
                     .into_iter()
                     .map(|v| v.map(Value::String).unwrap_or(Value::Null))
                     .collect(),
@@ -274,7 +274,7 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
                 &arg_text(args, "instance"),
                 &arg_text(args, "node"),
                 &arg_text(args, "k"),
-                &arg_array(args, "items"),
+                arg_array(args, "items"),
                 arg(args, "publish_version").unwrap_or(&Value::Null),
                 arg(args, "moment").and_then(|v| v.as_f64()),
             );
@@ -292,7 +292,7 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
 
         "task_grading.build_unit_names" => {
             let units = arg_array(args, "units");
-            let names = task_grading::build_unit_names(&units);
+            let names = task_grading::build_unit_names(units);
             with_ok(Value::Object(
                 names.into_iter().map(|(k, v)| (k, json!(v))).collect(),
             ))
@@ -351,20 +351,20 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
             let leaves = json_map_to_leaf_rows(arg_array(args, "leaves"));
             with_ok(Value::Object(task_grading::summarize_leaf_completion(
                 &leaves,
-                fresh_progress(args).as_ref(),
+                fresh_progress(args),
             )))
         }
         "task_grading.summarize_automatable_completion" => {
             let leaves = json_map_to_leaf_rows(arg_array(args, "leaves"));
             with_ok(Value::Object(task_grading::summarize_automatable_completion(
                 &leaves,
-                fresh_progress(args).as_ref(),
+                fresh_progress(args),
             )))
         }
         "task_grading.leaf_detail_rows" => {
             let leaves = json_map_to_leaf_rows(arg_array(args, "leaves"));
             with_ok(Value::Array(
-                task_grading::leaf_detail_rows(&leaves, fresh_progress(args).as_ref())
+                task_grading::leaf_detail_rows(&leaves, fresh_progress(args))
                     .into_iter()
                     .map(Value::Object)
                     .collect(),
@@ -372,28 +372,28 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
         }
         "task_grading.row_status_text" => with_ok(json!(task_grading::row_status_text(&arg_text(args, "status")))),
         "task_grading.leaf_excluded_text" => with_ok(json!(task_grading::leaf_excluded_text(
-            &arg_array(args, "excluded"),
+            arg_array(args, "excluded"),
             arg(args, "limit").and_then(|v| v.as_u64().map(|n| n as usize)).unwrap_or(3)
         ))),
         "task_grading.leaf_pending_text" => with_ok(json!(task_grading::leaf_pending_text(
-            &arg_array(args, "pending"),
+            arg_array(args, "pending"),
             arg(args, "limit").and_then(|v| v.as_u64().map(|n| n as usize)).unwrap_or(5)
         ))),
         "task_grading.attach_task_leaves" => {
             let index = leaf_index_from_args(args);
-            let mut tasks = arg_array(args, "tasks");
+            let mut tasks = arg_array(args, "tasks").to_vec();
             task_grading::attach_task_leaves(&mut tasks, &index);
             with_ok(Value::Array(tasks))
         }
         "task_grading.assign_task_scoring" => {
             let index = grading_index_from_args(args);
-            let mut tasks = arg_array(args, "tasks");
+            let mut tasks = arg_array(args, "tasks").to_vec();
             task_grading::assign_task_scoring(&mut tasks, &index);
             with_ok(Value::Array(tasks))
         }
         "task_grading.assign_task_records" => {
             let index = record_index_from_args(args);
-            let mut tasks = arg_array(args, "tasks");
+            let mut tasks = arg_array(args, "tasks").to_vec();
             task_grading::assign_task_records(&mut tasks, &index);
             with_ok(Value::Array(tasks))
         }
@@ -414,7 +414,7 @@ pub fn dispatch(command: &str, args: &JsonMap) -> Value {
             let names = arg(args, "unit_names").and_then(object).map(|m| {
                 m.iter().map(|(k, v)| (k.clone(), as_text(v))).collect()
             });
-            let groups = task_grading::find_unlinked_study_records(&units, &tasks, names.as_ref());
+            let groups = task_grading::find_unlinked_study_records(units, tasks, names.as_ref());
             with_ok(Value::Array(groups.into_iter().map(Value::Object).collect()))
         }
         "task_grading.format_unlinked_study_record_warnings" => {
@@ -583,8 +583,9 @@ pub fn dispatch_json(input: &str) -> Value {
         return with_error("请求必须是 JSON 对象");
     };
     let command = arg_text(map, "command");
-    let args = map.get("args").and_then(object).cloned().unwrap_or_default();
-    let result = dispatch(&command, &args);
+    let empty = Map::new();
+    let args = map.get("args").and_then(object).unwrap_or(&empty);
+    let result = dispatch(&command, args);
     if let Value::Object(ref map) = result {
         if map.contains_key("ok") {
             return result;
