@@ -7,7 +7,7 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
   * debug 保留控制台窗口输出运行日志，便于排错（exe 名带 -Debug 后缀）；
   * 安装版与便携版分别由独立 GitHub Actions job 打包；
   * 便携 ZIP 使用最高 Deflate 压缩；
-  * macOS 同步提供 .dmg 安装包（arm64 / x64 × release / debug）。
+  * 本次桌面界面为 Windows 原生 WinUI 3，macOS 暂无对应安装包。
   * 安装向导全面中文化，欢迎页显示「欢迎安装 UnipusAI-Helper-NEXT」，
     并采用 WinUI 3 / Fluent 风格（Segoe UI 字体、Mica 浅色背景、蓝色强调
     标题、圆角按钮与自定义向导插图 / 图标）。
@@ -20,7 +20,7 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
            标准输出 / 标准错误自动写入 logs/gui-stdout.log 与 gui-stderr.log，
            致命错误以系统弹窗提示（可用 UNIPUS_GUI_NO_DIALOG=1 关闭弹窗）。
   debug    UnipusAI-Helper-Debug.exe   保留控制台窗口，日志同时打印在终端；
-           适合排查驱动下载失败、QML 加载异常等问题。
+           适合排查驱动下载失败、WinUI 启动异常等问题。
 
 安装方式
 --------
@@ -37,6 +37,7 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
   UnipusAI-Helper.exe（或 -Debug.exe）  主程序（内置「设置」页）
   config.json            运行配置（首次已附带空模板）
   _internal/             运行所需依赖库（请勿删除或改名）
+                         其中 _internal/winui/ 为 WinUI 3 桌面程序及运行文件
                          其中 _internal/ffmpeg/win32-x64/ 为内置 FFmpeg 二进制
                          其中 _internal/whisper_models/base.pt 为内置 Whisper base 权重
   logs/                  运行日志；release 版的控制台输出也写在这里
@@ -61,7 +62,8 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
 
 运行环境要求
 ------------
-  * Windows 10/11 64 位
+  * Windows 10 2004 或更新版本 / Windows 11，64 位
+  * 桌面界面使用 WinUI 3；安装包内含 .NET 与 Windows App SDK 所需文件。
   * Microsoft Edge 浏览器（用于 Selenium 自动化）
   * FFmpeg：已内置，无需额外安装
   * Whisper base 模型：已内置，首次识别无需联网下载模型
@@ -76,16 +78,12 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
 
 界面主题（可选）
 ----------------
-  * 默认自动跟随 Windows 的浅色/深色应用模式与系统强调色。
-  * 可用环境变量覆盖：
-      UNIPUS_THEME=dark|light   强制深色或浅色
-      UNIPUS_ACCENT=#RRGGBB    自定义强调色
+  * 在应用「设置」中选择跟随系统、浅色或深色，并保存动画偏好。
 
 注意
 ----
   * config.json、logs/ 均生成在本目录（与 exe 同级），升级时请保留 config.json。
-  * 主程序含 PyTorch / Whisper / PySide6 等大型依赖，首次启动稍慢属正常。
-  * 旧版独立配置编辑器 config_editor.py 仅保留在项目源码中，不再单独发布。
+  * 主程序含 PyTorch / Whisper 和 WinUI 3 运行文件，首次启动稍慢属正常。
 
 构建与验证
 ----------
@@ -106,20 +104,11 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
       .venv\Scripts\python.exe scripts/build_variant.py --mode release --installer-only --package-target portable
       .venv\Scripts\python.exe scripts/build_variant.py --mode release --installer-only --package-target installer
     冒烟测试：.venv\Scripts\python.exe scripts/smoke_test.py --mode release
-  * 已验证：两种版本均可 offscreen 启动、QML 设置页正常加载、release 无终端且
-    标准输出重定向到日志、内置 FFmpeg 命中 PATH、内置 Whisper base.pt 随
-    payload 发布且离线 load_model 直命中本地文件、安装包与便携 zip 结构完整。
+  * 构建检查会验证 WinUI 程序文件已打包、release 无终端且标准输出重定向到日志，
+    内置 FFmpeg 与 Whisper base.pt 随 payload 发布。
   * Windows 便携 ZIP 使用 Deflate level 9；安装包使用 Inno Setup LZMA2 固实压缩。
     两类产物由独立 GitHub Actions job 构建并分别发布，避免安装版与便携版耦合。
   * GitHub Actions：.github/workflows/build-windows.yml 分开执行 payload、便携版和安装版 jobs；
     打 v* 标签时发布到 GitHub Release，也可手动选择发布，无需配置代码签名证书。
   * 本机若出现 Selenium Manager 联网失败（无法获取 msedgedriver），
     属于运行环境网络问题，不是 exe 打包问题；按上节使用缓存驱动即可。
-
-macOS 版本
-----------
-  macOS 版由 .github/workflows/build-macos.yml 在 macos-15（arm64）与
-  macos-15-intel（x64）上按 release/debug 构建四个 .dmg：release 为可直接拖入
-  「应用程序」的 .app（无终端），debug 为文件夹 + Run-Debug.command（终端启动）。
-  配置与日志位于 ~/Library/Application Support/UnipusAI-Helper/，
-  详见 README.md 的「macOS」一节。

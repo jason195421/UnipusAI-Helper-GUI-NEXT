@@ -1,6 +1,6 @@
 //! Rust port of the deterministic core of UnipusAI-Helper.
 //!
-//! The desktop Qt Quick shell, Selenium WebDriver automation, Whisper audio
+//! The desktop WinUI 3 shell, Selenium WebDriver automation, Whisper audio
 //! stack and Android application stay in their existing layers. This crate
 //! owns the business rules and data formats that can be migrated without
 //! changing the external contract.

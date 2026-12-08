@@ -1,0 +1,32 @@
+<Application
+    x:Class="UnipusAI.Helper.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="WorkbenchAccentBrush" Color="#0B766B" />
+                    <SolidColorBrush x:Key="WorkbenchMutedBrush" Color="#61716B" />
+                    <SolidColorBrush x:Key="WorkbenchPanelBrush" Color="#FFFFFF" />
+                    <SolidColorBrush x:Key="WorkbenchSubtleBrush" Color="#F3F6F4" />
+                    <SolidColorBrush x:Key="WorkbenchLineBrush" Color="#DCE4DF" />
+                    <SolidColorBrush x:Key="WorkbenchWarningBrush" Color="#AD6B19" />
+                    <SolidColorBrush x:Key="WorkbenchSuccessBrush" Color="#277654" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="WorkbenchAccentBrush" Color="#72D5C0" />
+                    <SolidColorBrush x:Key="WorkbenchMutedBrush" Color="#A8BCB0" />
+                    <SolidColorBrush x:Key="WorkbenchPanelBrush" Color="#202C27" />
+                    <SolidColorBrush x:Key="WorkbenchSubtleBrush" Color="#1A2520" />
+                    <SolidColorBrush x:Key="WorkbenchLineBrush" Color="#3A4B42" />
+                    <SolidColorBrush x:Key="WorkbenchWarningBrush" Color="#E4AF69" />
+                    <SolidColorBrush x:Key="WorkbenchSuccessBrush" Color="#95D8AD" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

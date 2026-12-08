@@ -17801,7 +17801,7 @@ class UCampusBot:
     def start(self):
         solver = AISolver(self.driver, self.config)
 
-        from unipus_helper.native_ui import NativeModernGUI
+        from unipus_helper.desktop_ui import NativeModernGUI
         self.gui = NativeModernGUI(self.driver, solver, self, globals())
 
         self._background_threads = [
@@ -18187,6 +18187,13 @@ class PopupWatcher:
         self.driver.execute_script(js)
 
 if __name__ == '__main__':
+    if '--check-ui' in sys.argv:
+        from unipus_helper.desktop_ui import validate_ui_assets
+
+        validate_ui_assets()
+        print('Desktop UI assets OK')
+        sys.exit(0)
+
     print('*' * 25 + "Unipus-Helper" + '*' * 25)
 
     # FFmpeg 已随程序内置：先把它注入 PATH，whisper 与环境检测即可直接命中，
@@ -18211,25 +18218,21 @@ if __name__ == '__main__':
     from unipus_helper.settings import is_config_ready
     if not is_config_ready():
         print("\n 首次启动：请在打开的设置页填写配置，保存后重新启动程序。")
-        from unipus_helper.native_ui import run_setup_mode
+        from unipus_helper.desktop_ui import run_setup_mode
         try:
-            run_setup_mode()
+            configured = run_setup_mode()
         except Exception as exc:
             print(f"\n 设置界面启动失败: {exc}")
             logger.exception("设置界面启动失败")
             _gui_fatal(f"设置界面启动失败: {exc}")
             sys.exit(1)
-        print("配置已保存，请重新启动程序。")
+        if configured:
+            print("配置已保存，请重新启动程序。")
         sys.exit(0)
 
     bot = None
     exit_code = 0
     try:
-        if not os.path.exists(os.path.join(BASE_DIR, 'config.json')):
-            from unipus_helper.native_ui import setup_first_run
-            qt_app, configured = setup_first_run()
-            if not configured:
-                sys.exit(0)
         bot = UCampusBot(os.path.join(BASE_DIR, 'config.json'), skip_check=skip_check)
         bot.start()
     except KeyboardInterrupt:

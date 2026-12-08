@@ -1,19 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Configuration storage for the workbench's built-in Settings page.
-
-The standalone PyQt5 / Fluent Widgets editor (config_editor.py) has been
-superseded: config.json is now read and written through this PySide6 QObject,
-exposed to QML as the "settings" context property, so the whole product
-ships as one program, one window and one process.
-"""
+"""Configuration storage shared by the desktop workbench and bot."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 import tempfile
-
-from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT
@@ -44,6 +36,7 @@ DEFAULT_CONFIG = {
     "answer_api_enabled": True,
     "theme_mode": "system",
     "animations_enabled": True,
+    "update_check": True,
     # 浏览器后端：edge（默认）/ chrome，见 unipus_helper/browser.py
     "browser": "edge",
 }
@@ -55,11 +48,12 @@ STRING_FIELDS = (
 )
 
 
-def load_config():
+def load_config(path=None):
     """Defaults merged with the on-disk config.json; never raises."""
+    config_path = Path(path) if path is not None else CONFIG_PATH
     cfg = dict(DEFAULT_CONFIG)
     try:
-        with CONFIG_PATH.open("r", encoding="utf-8") as handle:
+        with config_path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
         if isinstance(data, dict):
             cfg.update(data)
@@ -96,10 +90,11 @@ def _clean_token(value):
 
 
 def normalize_config(data):
-    """Coerce values coming from QML (QVariantMap) into the on-disk schema."""
+    """Coerce UI values while preserving config keys from newer versions."""
     if not isinstance(data, dict):
         data = {}
     out = dict(DEFAULT_CONFIG)
+    out.update(data)
     for key in STRING_FIELDS:
         out[key] = _as_text(data.get(key, DEFAULT_CONFIG[key]))
     out["token_full"] = _clean_token(data.get("token_full", ""))
@@ -119,33 +114,38 @@ def normalize_config(data):
         if not 0 <= value <= 100:
             raise ValueError(f"{key} must be between 0 and 100")
         out[key] = value
-    low, high, canonical = parse_target_accuracy(data.get("target_accuracy", "100"))
+    _, _, canonical = parse_target_accuracy(data.get("target_accuracy", "100"))
     out["target_accuracy"] = canonical
     out["skip_record_mode"] = normalize_skip_record_mode(data.get("skip_record_mode", "off"))
-    for key in ("debug_mode", "screenshot", "answer_api_enabled"):
+    for key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
         value = data.get(key, DEFAULT_CONFIG[key])
-        out[key] = value is True or (
-            isinstance(value, str) and value.casefold() == "true"
+        out[key] = value is True or value == 1 or (
+            isinstance(value, str) and value.strip().casefold() in ("true", "1", "yes", "on")
         )
     out.update(appearance_preferences(data))
     return out
 
 
-def save_config(data):
+def save_config(data, path=None):
     """Write config.json next to the executable. Raises on IO errors."""
-    out = normalize_config(data)
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not isinstance(data, dict):
+        raise ValueError("配置数据格式无效")
+    config_path = Path(path) if path is not None else CONFIG_PATH
+    merged = load_config(config_path)
+    merged.update(data)
+    out = normalize_config(merged)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=CONFIG_PATH.parent,
+            mode="w", encoding="utf-8", dir=config_path.parent,
             prefix=".config-", suffix=".tmp", delete=False,
         ) as handle:
             temporary_path = Path(handle.name)
             json.dump(out, handle, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_path, CONFIG_PATH)
+        os.replace(temporary_path, config_path)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -156,47 +156,3 @@ def is_config_ready():
     """True when the U Campus credentials needed to boot the bot are present."""
     config = load_config()
     return bool(_as_text(config.get("username")).strip() and _as_text(config.get("password")).strip())
-
-
-class SettingsBridge(QObject):
-    """Exposes config.json to QML as the "settings" context property."""
-
-    saved = Signal()
-    failed = Signal(str)
-
-    def __init__(self, parent=None, setup_mode=False):
-        super().__init__(parent)
-        self._setup_mode = bool(setup_mode)
-
-    @Property(bool, constant=True)
-    def setupMode(self):
-        return self._setup_mode
-
-    @Slot(result="QVariantMap")
-    def load(self):
-        return load_config()
-
-    @Slot("QVariantMap", result=bool)
-    def save(self, data):
-        if not isinstance(data, dict):
-            self.failed.emit("配置数据格式无效")
-            return False
-        try:
-            save_config(data)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-            return False
-        self.previewAppearance(**appearance_preferences(data))
-        self.saved.emit()
-        return True
-
-    @Slot(str, bool)
-    def previewAppearance(self, theme_mode, animations_enabled):
-        """Apply appearance without saving other fields or ending first-run setup."""
-        from .platform_theme import set_appearance
-
-        set_appearance(theme_mode, animations_enabled)
-
-    @Slot(result=bool)
-    def isReady(self):
-        return is_config_ready()

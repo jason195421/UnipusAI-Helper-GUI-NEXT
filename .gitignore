@@ -50,3 +50,8 @@ docs/answer-api.md
 AGENTS.md
 # Rust build output
 rust/target/
+
+# WinUI build output
+winui/**/bin/
+winui/**/obj/
+winui/publish/

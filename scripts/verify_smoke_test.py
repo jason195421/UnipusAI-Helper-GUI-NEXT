@@ -30,10 +30,11 @@ class SmokeDiagnosticsTests(unittest.TestCase):
             logdir = payload / "logs"
 
             def start_process(*args, **kwargs):
+                self.assertEqual(args[0][-1], "--check-ui")
                 self.assertEqual(kwargs["env"]["PYTHONUTF8"], "1")
                 self.assertEqual(kwargs["env"]["PYTHONIOENCODING"], "utf-8:backslashreplace")
                 if app_log:
-                    (logdir / "native-ui.log").write_text(app_log, encoding="utf-8")
+                    (logdir / "ui-check.log").write_text(app_log, encoding="utf-8")
                 return process
 
             with (
@@ -67,30 +68,30 @@ class SmokeDiagnosticsTests(unittest.TestCase):
         self.assertEqual(raw, output)
         self.assertIn("invalid output:", report)
 
-    def test_clean_early_exit_still_fails(self):
+    def test_successful_self_check_passes(self):
         result, terminal, _, report, _ = self.run_smoke(b"exited", returncode=0)
-        self.assertEqual(result, 1)
-        self.assertIn("process exited too early (rc=0)", terminal)
-        self.assertIn("exited early", report)
+        self.assertEqual(result, 0)
+        self.assertIn("self-check passed", terminal)
+        self.assertIn("self-check finished", report)
 
-    def test_healthy_timeout_still_passes(self):
+    def test_timeout_fails(self):
         result, terminal, _, report, process = self.run_smoke(
             "启动完成\n".encode("utf-8"), returncode=-15, timeout=True,
         )
-        self.assertEqual(result, 0)
-        self.assertIn("OK: survived", terminal)
-        self.assertIn("stopped after smoke timeout", report)
+        self.assertEqual(result, 1)
+        self.assertIn("UI self-check timed out", terminal)
+        self.assertIn("timed out", report)
         process.terminate.assert_called_once()
 
     def test_traceback_in_application_log_still_fails(self):
         result, terminal, _, report, _ = self.run_smoke(
             b"", timeout=True,
-            app_log="Traceback (most recent call last):\nRuntimeError: QML 加载失败\n",
+            app_log="Traceback (most recent call last):\nRuntimeError: 界面资源加载失败\n",
         )
         self.assertEqual(result, 1)
         self.assertIn("FAIL marker: Traceback", terminal)
-        self.assertIn("native-ui.log", report)
-        self.assertIn("QML 加载失败", report)
+        self.assertIn("ui-check.log", report)
+        self.assertIn("界面资源加载失败", report)
 
 
 if __name__ == "__main__":

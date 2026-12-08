@@ -4,7 +4,7 @@
 覆盖三处接入点：
 - `OpenAICompatibleClient.ask`（主作答）的 `max_tokens` / `temperature` 降级与策略记忆；
 - `VideoHandler._intelligent_select_answer`（视频弹窗题）的同款降级；
-- `native_ui` / `workbench_controller` 的探活降级、错误摘要与 403 地区受限识别。
+- `config_services` / `workbench_controller` 的探活降级、错误摘要与 403 地区受限识别。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import UnipusAI_Helper as helper
-from unipus_helper import native_ui as ui
+from unipus_helper import config_services as ui
 from unipus_helper.workbench_controller import WorkbenchController
 
 helper._load_runtime_dependencies()

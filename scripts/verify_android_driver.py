@@ -227,7 +227,7 @@ class DriverTests(unittest.TestCase):
         self.assertIsNone(self.evaluations()[-1]["frame"])
         self.assertEqual(self.driver._frames, [])
 
-    def test_prior_window_elements_are_rejected_after_native_ui_switch(self):
+    def test_prior_window_elements_are_rejected_after_native_view_switch(self):
         old_element = AndroidWebElement(self.driver, "old-node", "old-root", "window-one")
         self.bridge.handles.append("native-popup")
         self.bridge.current = "native-popup"

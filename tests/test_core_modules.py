@@ -1,4 +1,4 @@
-"""核心业务模块（task_grading / course_catalog / browser / workbench_controller / native_ui）离线单元测试。"""
+"""核心业务模块（task_grading / course_catalog / browser / workbench_controller / config_services）离线单元测试。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from unipus_helper import browser as b
-from unipus_helper import native_ui as ui
+from unipus_helper import config_services as ui
 from unipus_helper import task_grading as tg
 from unipus_helper.course_catalog import CourseCatalogMixin, describe_directory_page_state
 from unipus_helper.workbench_controller import WorkbenchController, log_level

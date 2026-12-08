@@ -1,14 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for UnipusAI-Helper.
 
-One spec produces two build variants, selected by the UNIPUS_BUILD_MODE
-environment variable (see scripts/build_variant.py):
+One Windows spec produces two build variants, selected by UNIPUS_BUILD_MODE:
 
-  UNIPUS_BUILD_MODE=debug    console=True  -> terminal visible on Windows,
-                               Terminal logs on macOS; name suffix "-Debug";
-                               no macOS .app bundle.
-  UNIPUS_BUILD_MODE=release  console=False -> pure GUI / windowed, no terminal;
-                               macOS gets a real .app bundle.
+  debug    console=True; terminal visible; name suffix "-Debug".
+  release  console=False; pure GUI / windowed, no terminal.
 
 The runtime (UnipusAI_Helper.py) detects a windowed build automatically
 (sys.stdout/stderr/stdin are None) and switches to GUI_MODE: stdio is
@@ -19,9 +15,11 @@ single source of truth for debug vs release behaviour.
 """
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 import os
-import platform as _platform
 import shutil
 import sys as _sys
+
+if _sys.platform != 'win32':
+    raise RuntimeError('WinUI 3 desktop builds require Windows')
 
 APP_VERSION = "3.9.19"
 
@@ -29,41 +27,28 @@ BUILD_MODE = os.environ.get("UNIPUS_BUILD_MODE", "release").strip().lower()
 if BUILD_MODE not in ("debug", "release"):
     BUILD_MODE = "release"
 IS_DEBUG = BUILD_MODE == "debug"
-IS_MAC = _sys.platform == "darwin"
 USE_UPX = _sys.platform == "win32" and os.environ.get("UNIPUS_ENABLE_UPX") == "1" and bool(shutil.which("upx"))
 SUFFIX = "-Debug" if IS_DEBUG else ""
 
-# A console=True macOS .app bundle writes LSBackgroundOnly into Info.plist,
-# which hides the Dock icon / menu bar and stops the QML window from appearing.
-# Therefore macOS console (debug) builds are shipped as a plain onedir folder
-# launched from Terminal, while only macOS release builds become a .app.
 CONSOLE = IS_DEBUG
-MAKE_APP_BUNDLE = IS_MAC and not IS_DEBUG
 
 EXE_NAME = "UnipusAI-Helper" + SUFFIX
 COLLECT_NAME = "UnipusAI-Helper" + SUFFIX
-APP_NAME = "UnipusAI-Helper" + SUFFIX + ".app"
-
 RUNTIME_HOOKS = [] if IS_DEBUG else ["scripts/gui_runtime_hook.py"]
 
-print("[spec] BUILD_MODE=%s IS_DEBUG=%s IS_MAC=%s CONSOLE=%s "
-      "MAKE_APP_BUNDLE=%s EXE_NAME=%s USE_UPX=%s" % (
-          BUILD_MODE, IS_DEBUG, IS_MAC, CONSOLE, MAKE_APP_BUNDLE, EXE_NAME, USE_UPX))
+print("[spec] BUILD_MODE=%s IS_DEBUG=%s CONSOLE=%s EXE_NAME=%s USE_UPX=%s" % (
+          BUILD_MODE, IS_DEBUG, CONSOLE, EXE_NAME, USE_UPX))
 
 
 def _ffmpeg_platform_id():
     """返回本次构建要内置的 ffmpeg/<id> 目录（与 ffmpeg_runtime.platform_id 一致）。"""
-    if _sys.platform == "win32":
-        return "win32-x64"
-    if _sys.platform == "darwin":
-        return "darwin-arm64" if _platform.machine() == "arm64" else "darwin-x64"
-    machine = _platform.machine().lower()
-    if machine in ("aarch64", "arm64"):
-        return "linux-arm64"
-    return "linux-x64"
+    return "win32-x64"
 
 
-datas = [('unipus_helper/qml', 'unipus_helper/qml')]
+_native_publish = os.path.join('winui', 'publish')
+if not os.path.isfile(os.path.join(_native_publish, 'UnipusAI.Helper.exe')):
+    raise RuntimeError('WinUI executable missing; run dotnet publish before PyInstaller')
+datas = [(_native_publish, 'winui')]
 datas += collect_data_files('whisper')
 datas += collect_data_files('selenium')
 
@@ -93,14 +78,8 @@ hiddenimports = collect_submodules('unipus_helper')
 # PyInstaller 静态分析发现不了这些动态导入，必须显式收集全部子模块，
 # 否则运行时报 ModuleNotFoundError: No module named 'selenium.webdriver.edge.options'。
 hiddenimports += collect_submodules('selenium')
-hiddenimports += [
-    'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtQml',
-    'PySide6.QtQuick', 'PySide6.QtQuickControls2', 'shiboken6',
-    'edge_tts', 'tiktoken_ext.openai_public', 'whisper',
-]
-# winreg / winsound only exist on Windows; keep them platform-gated.
-if _sys.platform == 'win32':
-    hiddenimports += ['winreg', 'winsound']
+hiddenimports += ['edge_tts', 'tiktoken_ext.openai_public', 'whisper']
+hiddenimports += ['winreg', 'winsound']
 
 a = Analysis(
     ['UnipusAI_Helper.py'],
@@ -111,8 +90,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=RUNTIME_HOOKS,
-    # 配置编辑已合并进主程序的 PySide6 / QML 设置页；旧版 PyQt5 编辑器不再打包。
-    excludes=['PyQt5', 'qfluentwidgets'],
+    excludes=['PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'qfluentwidgets'],
     noarchive=False,
     optimize=0,
 )
@@ -141,26 +119,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=USE_UPX,
-    upx_exclude=["*.pyd", "Qt*.dll"],
+    upx_exclude=["*.pyd"],
     name=COLLECT_NAME,
 )
-
-# A real .app bundle is only meaningful on macOS release builds.  Debug builds
-# (console=True) stay a plain onedir folder launched from Terminal, and Windows
-# never produces a .app.
-if MAKE_APP_BUNDLE:
-    from PyInstaller.building.osx import BUNDLE
-
-    app = BUNDLE(
-        coll,
-        name=APP_NAME,
-        icon=None,
-        bundle_identifier='com.jason195421.unipusai-helper',
-        version=APP_VERSION,
-        info_plist={
-            'NSHighResolutionCapable': True,
-            'LSMinimumSystemVersion': '11.0',
-            'CFBundleDisplayName': 'UnipusAI-Helper',
-            'CFBundleName': 'UnipusAI-Helper',
-        },
-    )

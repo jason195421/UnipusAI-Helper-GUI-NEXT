@@ -32,6 +32,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Set up .NET 8 for WinUI
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: Verify smoke-test diagnostics
         shell: pwsh
         run: python scripts/verify_smoke_test.py
@@ -85,7 +90,7 @@ jobs:
         env:
           BUILD_MODE: ${{ matrix.mode }}
 
-      - name: Smoke test compressed payload (offscreen)
+      - name: Smoke test compressed payload
         shell: pwsh
         run: python scripts/smoke_test.py --mode $env:BUILD_MODE --seconds 12
         env:

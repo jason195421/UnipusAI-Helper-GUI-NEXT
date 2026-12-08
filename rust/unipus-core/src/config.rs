@@ -1,4 +1,4 @@
-//! Rust port of the non-Qt part of `unipus_helper/settings.py`.
+//! Rust port of the pure configuration logic in `unipus_helper/settings.py`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,13 +35,24 @@ pub fn default_config() -> JsonMap {
     map.insert("answer_api_enabled".into(), json!(true));
     map.insert("theme_mode".into(), json!("system"));
     map.insert("animations_enabled".into(), json!(true));
+    map.insert("update_check".into(), json!(true));
     map.insert("browser".into(), json!("edge"));
     map
 }
 
 const STRING_FIELDS: [&str; 12] = [
-    "username", "password", "url", "token_full", "api_key", "base_url", "model",
-    "tts_engine", "tts_voice", "tts_proxy", "browser", "target_accuracy",
+    "username",
+    "password",
+    "url",
+    "token_full",
+    "api_key",
+    "base_url",
+    "model",
+    "tts_engine",
+    "tts_voice",
+    "tts_proxy",
+    "browser",
+    "target_accuracy",
 ];
 
 fn as_text_default(value: Option<&Value>, default: &str) -> String {
@@ -58,10 +69,24 @@ fn clean_token(value: Option<&Value>) -> String {
         && ((chars[0] == '\'' && chars[chars.len() - 1] == '\'')
             || (chars[0] == '"' && chars[chars.len() - 1] == '"'))
     {
-        chars[1..chars.len() - 1].iter().collect::<String>().trim().to_string()
+        chars[1..chars.len() - 1]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string()
     } else {
         text
     }
+}
+
+fn config_number(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        Value::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+    .filter(|number: &f64| number.is_finite())
 }
 
 pub fn appearance_preferences(data: Option<&JsonMap>) -> JsonMap {
@@ -104,37 +129,28 @@ pub fn normalize_config(data: Option<&JsonMap>) -> Result<JsonMap, String> {
     let data = data.cloned().unwrap_or_default();
     let defaults = default_config();
     let mut out = defaults.clone();
+    out.extend(data.clone());
     for key in STRING_FIELDS {
         out.insert(
             key.to_string(),
-            json!(as_text_default(data.get(key), defaults[key].as_str().unwrap_or(""))),
+            json!(as_text_default(
+                data.get(key),
+                defaults[key].as_str().unwrap_or("")
+            )),
         );
     }
-    out.insert("token_full".into(), json!(clean_token(data.get("token_full"))));
-    let max_tokens = data
-        .get("max_tokens")
-        .and_then(|v| v.as_f64())
-        .and_then(|v| {
-            if v.is_finite() {
-                Some(v as i64)
-            } else {
-                None
-            }
-        })
+    out.insert(
+        "token_full".into(),
+        json!(clean_token(data.get("token_full"))),
+    );
+    let max_tokens = config_number(data.get("max_tokens"))
+        .map(|value| value as i64)
         .unwrap_or(32768);
     out.insert("max_tokens".into(), json!(max_tokens));
-    let temperature = data
-        .get("temperature")
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.3);
+    let temperature = config_number(data.get("temperature")).unwrap_or(0.3);
     out.insert("temperature".into(), json!(temperature));
     for key in ["record_score_threshold", "score_threshold"] {
-        let value = data
-            .get(key)
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .unwrap_or_else(|| defaults[key].as_f64().unwrap());
+        let value = config_number(data.get(key)).unwrap_or_else(|| defaults[key].as_f64().unwrap());
         if !(0.0..=100.0).contains(&value) {
             return Err(format!("{} must be between 0 and 100", key));
         }
@@ -146,11 +162,21 @@ pub fn normalize_config(data: Option<&JsonMap>) -> Result<JsonMap, String> {
         "skip_record_mode".into(),
         json!(normalize_skip_record_mode(data.get("skip_record_mode"))?),
     );
-    for key in ["debug_mode", "screenshot", "answer_api_enabled"] {
+    for key in [
+        "debug_mode",
+        "screenshot",
+        "answer_api_enabled",
+        "update_check",
+    ] {
         let flag = match data.get(key) {
             Some(Value::Bool(flag)) => *flag,
-            Some(Value::String(text)) => text.to_lowercase() == "true",
-            _ => false,
+            Some(Value::Number(number)) => number.as_f64() == Some(1.0),
+            Some(Value::String(text)) => matches!(
+                text.trim().to_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            ),
+            Some(_) => false,
+            None => defaults[key].as_bool().unwrap_or(false),
         };
         out.insert(key.to_string(), json!(flag));
     }
@@ -176,7 +202,11 @@ pub fn load_config(path: &Path) -> JsonMap {
 }
 
 pub fn save_config(path: &Path, data: Option<&JsonMap>) -> Result<(), String> {
-    let out = normalize_config(data)?;
+    let mut merged = load_config(path);
+    if let Some(data) = data {
+        merged.extend(data.clone());
+    }
+    let out = normalize_config(Some(&merged))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -191,8 +221,12 @@ pub fn save_config(path: &Path, data: Option<&JsonMap>) -> Result<(), String> {
 }
 
 pub fn is_config_ready(config: &JsonMap) -> bool {
-    !as_text_default(config.get("username"), "").trim().is_empty()
-        && !as_text_default(config.get("password"), "").trim().is_empty()
+    !as_text_default(config.get("username"), "")
+        .trim()
+        .is_empty()
+        && !as_text_default(config.get("password"), "")
+            .trim()
+            .is_empty()
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
@@ -206,18 +240,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn normalizes_qml_style_values() {
+    fn normalizes_ui_values() {
         let input = json!({
             "username": "  user ",
             "token_full": "'abc'",
             "max_tokens": "32768.0",
             "temperature": "0.3",
-            "score_threshold": 95,
+            "score_threshold": "95",
             "target_accuracy": "80-90",
             "skip_record_mode": "ALL",
             "theme_mode": "DARK",
             "animations_enabled": "false",
-            "debug_mode": "true"
+            "debug_mode": "true",
+            "update_check": "off",
+            "future_option": {"enabled": true}
         });
         let data = object(&input).unwrap();
         let out = normalize_config(Some(data)).unwrap();
@@ -227,6 +263,35 @@ mod tests {
         assert_eq!(out["theme_mode"], json!("dark"));
         assert_eq!(out["animations_enabled"], json!(false));
         assert_eq!(out["debug_mode"], json!(true));
+        assert_eq!(out["update_check"], json!(false));
+        assert_eq!(out["answer_api_enabled"], json!(true));
+        assert_eq!(out["future_option"], json!({"enabled": true}));
+        assert_eq!(out["max_tokens"], json!(32768));
+        assert_eq!(out["temperature"], json!(0.3));
+        assert_eq!(out["score_threshold"], json!(95.0));
+    }
+
+    #[test]
+    fn saving_partial_config_preserves_existing_fields() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("unipus-config-{}-{stamp}.json", std::process::id()));
+        fs::write(
+            &path,
+            r#"{"username":"alice","future_option":{"enabled":true},"update_check":false}"#,
+        )
+        .unwrap();
+        let patch = json!({"theme_mode":"dark"});
+        save_config(&path, Some(object(&patch).unwrap())).unwrap();
+        let loaded = load_config(&path);
+        assert_eq!(loaded["username"], json!("alice"));
+        assert_eq!(loaded["future_option"], json!({"enabled": true}));
+        assert_eq!(loaded["update_check"], json!(false));
+        assert_eq!(loaded["theme_mode"], json!("dark"));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -4,15 +4,14 @@
 
 The build mode is forwarded to UnipusAI-Helper.spec through UNIPUS_BUILD_MODE:
 
-  debug    console=True  -> terminal visible (Windows) / Terminal logs (macOS)
-           name suffix "-Debug", no macOS .app bundle
-  release  console=False -> pure GUI / windowed, no terminal; macOS .app bundle
+  debug    console=True  -> terminal visible, name suffix "-Debug"
+  release  console=False -> pure GUI / windowed, no terminal
 
 Installer tool-chain:
   Windows  Inno Setup 6 ISCC.exe. Discovery order:
            --iscc / UNIPUS_ISCC / ISCC on PATH / common Program Files paths /
            .tools/inno6/ISCC.exe (portable).
-  macOS    hdiutil (available on all GitHub-hosted macOS runners).
+The desktop frontend is a self-contained WinUI 3 program built with .NET 8.
 
 Usage:
   python scripts/build_variant.py --mode release
@@ -62,13 +61,11 @@ def exe_filename(mode):
 
 
 def payload_path(mode):
-    if sys.platform == "darwin" and mode == "release":
-        return DIST / "UnipusAI-Helper.app"
     return DIST / folder_name(mode)
 
 
 def is_ondir(payload):
-    return payload.is_dir() and not payload.name.endswith(".app")
+    return payload.is_dir()
 
 
 def build_pyinstaller(mode):
@@ -77,6 +74,25 @@ def build_pyinstaller(mode):
     env.setdefault("PYTHONUTF8", "1")
     run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
          "UnipusAI-Helper.spec"], env=env)
+
+
+def build_winui():
+    project = ROOT / "winui" / "UnipusAI.Helper" / "UnipusAI.Helper.csproj"
+    if not project.is_file():
+        raise SystemExit("[build] ERROR: WinUI project not found: " + str(project))
+    dotnet = shutil.which("dotnet")
+    if dotnet is None:
+        local_sdk = ROOT / ".tools" / "dotnet" / "dotnet.exe"
+        if local_sdk.is_file():
+            dotnet = str(local_sdk)
+    if dotnet is None:
+        raise SystemExit("[build] ERROR: .NET 8 SDK not found (dotnet)")
+    run([dotnet, "publish", project, "-c", "Release", "-r", "win-x64",
+         "--self-contained", "true", "-p:WindowsPackageType=None",
+         "-p:WindowsAppSDKSelfContained=true", "-o", ROOT / "winui" / "publish"])
+    native_exe = ROOT / "winui" / "publish" / "UnipusAI.Helper.exe"
+    if not native_exe.is_file():
+        raise SystemExit("[build] ERROR: WinUI publish did not produce " + str(native_exe))
 
 
 def build_native_extension():
@@ -103,9 +119,7 @@ def assemble_payload(mode):
     payload = payload_path(mode)
     if not payload.exists():
         raise SystemExit("[build] ERROR: PyInstaller output not found: " + str(payload))
-    # Only Windows keeps config.json / logs next to the exe. On macOS paths.py
-    # stores them under ~/Library/Application Support/UnipusAI-Helper.
-    if sys.platform == "win32" and is_ondir(payload):
+    if is_ondir(payload):
         cfg = payload / "config.json"
         if not cfg.exists():
             shutil.copy2(ROOT / "config.example.json", cfg)
@@ -117,27 +131,30 @@ def assemble_payload(mode):
 
 
 def verify_payload(mode, payload):
-    """Cheap structural checks that catch a broken COLLECT/BUNDLE early."""
+    """Cheap structural checks that catch a broken COLLECT early."""
     problems = []
-    if sys.platform == "darwin" and payload.name.endswith(".app"):
-        if not (payload / "Contents" / "MacOS").is_dir():
-            problems.append("malformed .app bundle: " + str(payload))
+    exe = payload / exe_filename(mode)
+    if not exe.is_file():
+        problems.append("launcher not found: " + exe_filename(mode))
     else:
-        exe = payload / exe_filename(mode)
-        if not exe.is_file() and not list(payload.rglob(exe_filename(mode))):
-            problems.append("launcher not found: " + exe_filename(mode))
-        if exe.is_file() and sys.platform == "win32":
-            with open(exe, "rb") as fh:
-                magic = fh.read(2)
-            if magic != b"MZ":
-                problems.append("not a PE/MZ binary: " + str(exe))
-        if not list(payload.rglob("SettingsPage.qml")):
-            problems.append("missing bundled QML SettingsPage.qml")
-        ff = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-        if not list(payload.rglob(ff)):
-            problems.append("missing bundled " + ff)
-        if sys.platform == "win32" and not (payload / "config.json").is_file():
-            problems.append("missing config.json template")
+        with open(exe, "rb") as fh:
+            magic = fh.read(2)
+        if magic != b"MZ":
+            problems.append("not a PE/MZ binary: " + str(exe))
+    native_dirs = [path.parent for path in payload.rglob("UnipusAI.Helper.exe")
+                   if path.parent.name == "winui"]
+    if not native_dirs:
+        problems.append("missing bundled WinUI executable")
+    else:
+        native_dir = native_dirs[0]
+        for sidecar in ("UnipusAI.Helper.dll", "UnipusAI.Helper.runtimeconfig.json",
+                        "UnipusAI.Helper.pri", "Microsoft.UI.pri"):
+            if not (native_dir / sidecar).is_file():
+                problems.append("missing bundled WinUI " + sidecar)
+    if not list(payload.rglob("ffmpeg.exe")):
+        problems.append("missing bundled ffmpeg.exe")
+    if not (payload / "config.json").is_file():
+        problems.append("missing config.json template")
     # 内置 Whisper 权重必须随 payload 发布（首次语音识别零联网）。
     if not list(payload.rglob("whisper_models/base.pt")):
         problems.append("missing bundled whisper_models/base.pt")
@@ -203,49 +220,9 @@ def portable_zip(mode, payload):
     return out
 
 
-def mac_arch():
-    import platform
-    return "x64" if platform.machine() == "x86_64" else "arm64"
-
-
-def macos_dmg(mode, payload):
-    if mode == "release":
-        # Ad-hoc sign before the DMG is created. Non-fatal: unsigned bundles
-        # still run after the user clears the quarantine flag.
-        run(["codesign", "--force", "--deep", "--sign", "-", str(payload)],
-            check=False)
-    stage = DIST / ("dmg-stage-" + mode)
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True)
-    shutil.copytree(payload, stage / payload.name, symlinks=True)
-    if mode == "release":
-        try:
-            (stage / "Applications").symlink_to(Path("/Applications"))
-        except OSError:
-            pass
-        readme = "README-macOS.txt"
-    else:
-        launcher = stage / "Run-Debug.command"
-        launcher.write_text(
-            "#!/bin/bash\n"
-            'cd "$(dirname "$0")/' + payload.name + '"\n'
-            "exec ./" + exe_filename(mode) + ' "$@"\n',
-            encoding="utf-8")
-        launcher.chmod(0o755)
-        readme = "README-macOS-Debug.txt"
-    shutil.copy2(ROOT / "README.md", stage / readme)
-    INSTALLER_DIR.mkdir(parents=True, exist_ok=True)
-    out = INSTALLER_DIR / ("UnipusAI-Helper-macOS-%s-%s.dmg" % (mac_arch(), mode))
-    if out.exists():
-        out.unlink()
-    run(["hdiutil", "create", "-volname", "UnipusAI-Helper " + mode,
-         "-srcfolder", str(stage), "-ov", "-format", "UDZO", str(out)])
-    log("DMG: " + str(out))
-    return out
-
-
 def main():
+    if sys.platform != "win32":
+        raise SystemExit("[build] ERROR: WinUI 3 desktop builds require Windows")
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["debug", "release"], required=True)
     ap.add_argument("--iscc", default=None)
@@ -264,29 +241,22 @@ def main():
 
     if not args.installer_only:
         build_native_extension()
+        build_winui()
         build_pyinstaller(args.mode)
     payload = assemble_payload(args.mode)
     verify_payload(args.mode, payload)
 
     outputs = []
     if package_target != "none":
-        if sys.platform == "win32":
-            if package_target in ("all", "installer"):
-                iscc = find_iscc(args.iscc)
-                if iscc is None:
-                    log("WARNING: ISCC.exe not found - skipping the setup installer. "
-                        "Install Inno Setup 6 or pass --iscc / UNIPUS_ISCC.")
-                else:
-                    outputs.append(windows_installer(args.mode, payload, iscc))
-            if package_target in ("all", "portable"):
-                outputs.append(portable_zip(args.mode, payload))
-        elif sys.platform == "darwin":
-            if package_target in ("all", "installer"):
-                outputs.append(macos_dmg(args.mode, payload))
-            elif package_target == "portable":
-                raise SystemExit("[build] ERROR: portable packages are Windows-only")
-        else:
-            log("WARNING: no installer toolchain here; payload left in dist/.")
+        if package_target in ("all", "installer"):
+            iscc = find_iscc(args.iscc)
+            if iscc is None:
+                log("WARNING: ISCC.exe not found - skipping the setup installer. "
+                    "Install Inno Setup 6 or pass --iscc / UNIPUS_ISCC.")
+            else:
+                outputs.append(windows_installer(args.mode, payload, iscc))
+        if package_target in ("all", "portable"):
+            outputs.append(portable_zip(args.mode, payload))
 
     log("payload: " + str(payload))
     for o in outputs:

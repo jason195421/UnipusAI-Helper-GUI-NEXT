@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline unit tests for PR #84 (parser, TF normalization, CSS selected state, catalog, executor, QML)."""
+"""Offline unit tests for PR #84 parser, grading, catalog, and executor fixes."""
 from __future__ import annotations
 
 import threading
@@ -448,15 +448,6 @@ class VocabularyDropdownAndHandlersTests(unittest.TestCase):
         state = ctrl._inspect_item(q, "1.A")
         self.assertIsNotNone(state)
         self.assertEqual(state["kind"], "link_match")
-
-    def test_config_editor_qml_uses_sequences_list_for_standard_key(self):
-        qml_path = Path(helper.__file__).resolve().parent / "unipus_helper" / "qml" / "ConfigEditor.qml"
-        content = qml_path.read_text(encoding="utf-8")
-        self.assertIn("sequences: [StandardKey.Save]", content)
-        self.assertIn("sequences: [StandardKey.Close]", content)
-        self.assertNotIn("sequence: StandardKey.Save", content)
-        self.assertNotIn("sequence: StandardKey.Close", content)
-
 
 if __name__ == "__main__":
     unittest.main()

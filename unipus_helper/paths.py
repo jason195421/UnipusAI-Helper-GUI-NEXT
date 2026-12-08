@@ -10,8 +10,8 @@ def _project_root() -> Path:
 
     A frozen Windows build keeps them next to the exe.  A macOS .app bundle is
     read-only (code signing / Gatekeeper translocation), so its user data goes
-    to the standard Application Support location instead.  QML_DIR and the
-    bundled FFmpeg live inside the bundle and are deliberately NOT affected.
+    to the standard Application Support location instead. Bundled assets and
+    FFmpeg live inside the bundle and are deliberately NOT affected.
     """
     override = (os.environ.get("UNIPUS_DATA_DIR") or "").strip()
     if override:
@@ -30,4 +30,3 @@ def _project_root() -> Path:
 
 
 PROJECT_ROOT = _project_root()
-QML_DIR = PACKAGE_ROOT / "qml"

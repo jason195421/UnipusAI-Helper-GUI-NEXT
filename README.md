@@ -1,16 +1,12 @@
 # UnipusAI-Helper NEXT
 
 <p align="center">
-  <img src="docs/images/1.png" alt="UnipusAI-Helper" width="900" />
-</p>
-
-<p align="center">
   基于 UnipusAI-Helper为上游的，加上了易用的图形化界面，使其易用，本地化了方法，本项目部代码由AI贡献
 </p>
 
 <p align="center">  
   <img alt="Version" src="https://img.shields.io/badge/version-3.9.19-2561C7">
-  <img alt="GUI" src="https://img.shields.io/badge/gui-Qt_Quick-2561C7">
+  <img alt="GUI" src="https://img.shields.io/badge/gui-WinUI_3-2561C7">
   <img alt="Browser" src="https://img.shields.io/badge/browser-Selenium-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
   <img src="https://img.shields.io/badge/license-AGPLv3-blue.svg" alt="License">
@@ -26,13 +22,12 @@
 - **任务筛选**：默认选择未完成必修，支持搜索、状态筛选和排除不计分任务。
 - **断点续跑**：完成一项自动取消勾选，停止后保留剩余选择，方便继续处理。
 - **桌面工作台**：集中查看课程进度、任务列表和运行日志，内置「设置」页可随时修改配置。
-- **外观开关**：在「设置 → 外观与动效」切换深色模式、恢复跟随系统，或开关界面动画；更改即时预览，点击「保存设置」后重启仍保留。
-- **轻量动效**：页面淡入、按钮按压、任务勾选与进度平滑过渡；支持可用的系统「减少动态效果」偏好，也可设置 `UNIPUS_REDUCED_MOTION=1` 强制关闭动效，`UNIPUS_THEME=dark|light` 可固定主题。
-- **平台自适应界面**：Windows 采用 WinUI 3 / Fluent 风格（Mica 渐变、圆角、系统强调色、浅/深色跟随系统），macOS 采用原生 Aqua 风格，一套 Qt Quick 界面按平台自动切换。
+- **外观设置**：在「设置」中切换浅色、深色或跟随系统模式，并保存动画偏好。
+- **Windows 原生界面**：工作台由 C# / WinUI 3 实现，使用系统窗口、控件和浅深色主题；Python 继续负责课程扫描与任务执行。
 - **内置 FFmpeg**：语音识别所需的 `ffmpeg` / `ffprobe` 随程序打包，启动时自动加入 PATH，无需联网下载或手工安装。
 - **双版本构建**：桌面平台提供 **release**（纯 GUI、无终端窗口）与 **debug**（保留控制台输出便于排错）两种构建，由 `UNIPUS_BUILD_MODE` 一键切换；release 版启动时自动把标准输出/错误重定向到日志文件，致命错误改为系统弹窗。
-- **安装包发布**：Windows 分开构建 Inno Setup 安装版与便携版；便携 ZIP 使用最高 Deflate 压缩，PyInstaller 可执行文件使用经 SHA-256 校验的 UPX 压缩；macOS 用 `hdiutil` 生成 `.dmg`（release 为可拖入「应用程序」的 `.app`，debug 附带 `Run-Debug.command`）。
-- **双平台自动构建**：`.github/workflows/build-windows.yml` 将 Windows payload、便携版与安装版分开为独立 job；`build-macos.yml` 在 `macos-15`（arm64）/ `macos-15-intel`（x64）上按 debug × release 矩阵构建，打 `v*` 标签时发布到 GitHub Release。macOS 配置与日志写入 `~/Library/Application Support/UnipusAI-Helper/`，保持应用包只读。
+- **安装包发布**：Windows 分开构建 Inno Setup 安装版与便携版；便携 ZIP 使用最高 Deflate 压缩，Python 启动器和 WinUI 程序一并打包。
+- **自动构建**：`.github/workflows/build-windows.yml` 构建 Windows payload、便携版与安装版，并在打 `v*` 标签时发布到 GitHub Release。当前桌面界面仅支持 Windows。
 - **Android 独立版（开发验证中）**：原生触屏界面与内置 WebView 在手机上运行，嵌入 Python 复用任务处理逻辑，支持深色模式和动画开关；已接入系统离线英语 TTS、WebAudio 录音注入和 whisper.cpp / FFmpeg 本地转写，模型单独下载。构建、安装、语音依赖与验证边界见 [安卓说明](android/README.md)；当前不宣称已完成真机或真实课程验证。
 
 上面的桌面浏览器、Whisper、FFmpeg 与自动录音能力不全部适用于安卓；安卓版的支持范围以 [安卓说明](android/README.md#当前功能与限制) 为准。
@@ -46,25 +41,25 @@
 ```text
 UnipusAI-Helper/
 ├── UnipusAI_Helper.py          # 主程序入口
-├── config_editor.py           # 旧版独立配置编辑器（源码保留，不再发布）
 ├── config.example.json        # 配置示例
 ├── config.json                # 本地配置（不提交）
 ├── requirements.txt           # Python 依赖
 ├── README.md
 ├── LICENSE
-├── unipus_helper/             # 业务模块与原生界面
+├── unipus_helper/             # Python 业务模块与桌面桥接
 │   ├── audio_recognizer.py    # 音频转写
 │   ├── browser.py            # 浏览器后端规格（检测与启动共用）
 │   ├── environment_checker.py # 环境检查
 │   ├── course_catalog.py     # 课程目录扫描
 │   ├── task_grading.py       # 计分状态识别与筛选
 │   ├── workbench_controller.py # 任务状态、调度与日志
-│   ├── native_ui.py          # Python / QML 桥接
-│   ├── settings.py            # 配置读写与内置设置页桥接
+│   ├── desktop_ui.py         # WinUI 程序启动与本地通信
+│   ├── config_services.py    # 配置和接口辅助操作
+│   ├── settings.py           # 配置读写
 │   ├── paths.py              # 项目与资源路径
 │   ├── ffmpeg_runtime.py      # 内置 FFmpeg 定位与 PATH 注入
-│   ├── platform_theme.py     # 平台 / 明暗 / 强调色检测（注入 QML）
-│   └── qml/                  # 原生界面组件、主题与图标
+│   └── update_check.py       # 更新检查
+├── winui/                     # C# / WinUI 3 桌面项目
 ├── android/                   # Android 原生界面、WebView 内核与 APK 构建配置
 ├── ffmpeg/                    # 内置 FFmpeg 二进制（脚本下载生成，不提交）
 ├── scripts/                   # fetch_ffmpeg.py / build_variant.py / smoke_test.py 等
@@ -95,7 +90,8 @@ python scripts/verify_rust_parity.py   # 对比 Rust 与 Python 的纯函数输�
 
 - Windows：`UnipusAI-Helper-Setup-<版本>-win-x64-<mode>.exe`（安装到 `%LOCALAPPDATA%\UnipusAI-Helper`，
   带开始菜单/桌面快捷方式），或 `UnipusAI-Helper-<版本>-win-x64-<mode>.zip` 便携解压即用。两种产物分别构建和发布。
-- macOS：`UnipusAI-Helper-macOS-<arch>-<mode>.dmg`，详见下方「macOS」一节。
+
+桌面版当前仅支持 Windows；Android 版有独立的开发验证流程。
 
 `<mode>` 为 `release`（推荐，纯 GUI 无终端）或 `debug`（保留控制台日志）；
 两种版本使用不同的安装标识，可并存安装。
@@ -107,6 +103,7 @@ git clone https://github.com/jason195421/UnipusAI-Helper.git
 cd UnipusAI-Helper
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+dotnet publish winui/UnipusAI.Helper/UnipusAI.Helper.csproj -c Release -r win-x64 --self-contained true -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -o winui/publish
 .venv\Scripts\python.exe UnipusAI_Helper.py
 ```
 
@@ -128,38 +125,12 @@ py -3.12 scripts/build_android.py --bootstrap
 
 成功后 APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。适用设备、手动登录与麦克风权限、构建前提和未支持功能见 [完整安卓说明](android/README.md)。
 
-### macOS
+### 从源码构建 Windows 界面
 
-**方式一：直接下载打包好的 `.dmg`（推荐）**
-
-项目的 GitHub Actions（`.github/workflows/build-macos.yml`）会在打 `v*` 标签时按
-`macos-15`（arm64）/ `macos-15-intel`（x64）× `release` / `debug` 构建四个
-`UnipusAI-Helper-macOS-<arch>-<mode>.dmg`。release 版打开 DMG 后把
-`UnipusAI-Helper.app` 拖进「应用程序」即可，双击启动**不显示终端窗口**；
-debug 版是一个普通文件夹加 `Run-Debug.command`，双击 `.command` 从终端启动以保留日志。
-首次打开若提示「已损坏」或「无法验证开发者」，在终端执行一次
-`xattr -cr /Applications/UnipusAI-Helper.app` 即可（清除未签名构建的隔离属性）。
-FFmpeg 已内置在应用包里，语音识别无需另装；配置、日志写到
-`~/Library/Application Support/UnipusAI-Helper/`，应用包本身保持只读。
-
-**方式二：从源码运行**
-
-```bash
-brew install --cask microsoft-edge      # 默认后端（FFmpeg、Whisper 已内置）；想用 Chrome 就改成 google-chrome
-
-./scripts/config.sh                     # 启动主程序（首次自动进入设置页）
-.venv/bin/python UnipusAI_Helper.py      # 启动主程序
-```
-
-脚本会自动检测并初始化 `.venv`、安装依赖；源码模式下如需内置 FFmpeg，先运行一次
-`python scripts/fetch_ffmpeg.py --platform darwin-arm64`（Intel 用 `darwin-x64`），
-不运行则回退使用系统 `ffmpeg`。也可以在访达里双击 `scripts/UnipusAI-Helper.command`。
-首次双击若提示「无法打开」，右键 →「打开」，或在终端补一下执行权限：
-`chmod +x scripts/config.sh scripts/UnipusAI-Helper.command`。
-
-原生工作台保留系统标题栏与窗口操作：Windows 使用系统边框并采用 WinUI 3 / Fluent
-风格（Mica 渐变、圆角、系统强调色、浅/深色跟随系统），macOS 使用系统红绿灯与原生
-Aqua 风格；同一套 Qt Quick / QML 界面按平台自动切换配色、圆角与字体。
+需要 Windows 10 2004 或更新版本（或 Windows 11）、.NET 8 SDK 和 Visual Studio 的 Windows 应用开发工具。
+在安装 Python 依赖后运行 `python scripts/build_variant.py --mode release`，脚本会先发布
+`winui/UnipusAI.Helper`，再打包 Python 启动器与原生界面。源码直接启动前，也需先发布
+WinUI 项目。macOS 暂不提供此桌面界面或安装包。
 
 ---
 

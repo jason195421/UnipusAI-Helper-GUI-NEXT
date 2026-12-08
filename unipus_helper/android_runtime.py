@@ -2,7 +2,7 @@
 
 Chaquopy calls these functions from an Android worker thread. This module is
 standard-library-only until initialize() has selected the app-private data
-directory; it never imports the desktop Qt interface or starts a WebDriver
+directory; it never imports the desktop WinUI host or starts a WebDriver
 service. Browser requests are served by the activity's native WebView bridge.
 """
 from __future__ import annotations
