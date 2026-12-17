@@ -4,6 +4,15 @@
 
 ---
 
+## v3.9.23（2026-12-08）
+
+修复旧版 `course-v2` 教材被误判未打开与占位锁定退出的严重回归，并加固 v3 音视频完成判定、工作台未确认提示与配置页接口探测异常处理。
+
+- `[fix]` `TASK_PAGE_MARKER_JS` 补齐 `course-v2`（`ucontent.unipus.cn`）与 `iTest` 页面容器标记，`_wait_task_page_opened` 兼容仅 hash 变化的 SPA 路由跳转，修复《新视野大学英语 视听说教程 2》等原有教材误报「任务页未打开」的问题
+- `[fix]` `_process_selected_tab` 恢复 `select_course_unit(..., settle_timeout=3.0)` 并对扫描期非锁定任务的瞬间占位「已锁定」轮询等待刷新，修复退回目录时误报「任务仍未解锁」的问题
+- `[fix]` `_publish_try_play` 绑定 `ended` 事件监听 `__ucEnded` 防止播完归零漏检，懒加载封面兜底仅匹配新挂载媒体防止跨小节误抓旧视频，并将 `hasPopup` 收窄为带作答控件/测验弹窗类名的弹窗且限制 90s 宽限上限
+- `[fix]` 细化 `WorkbenchController._task_unconfirmed` 日志原因（区分停止、核对异常与平台未确认），并为 `_probe_api_worker` / `_fetch_models_worker` 增加兜底异常捕获防止检测状态永久卡死
+
 ---
 
 ## v3.9.22（2026-12-07）
