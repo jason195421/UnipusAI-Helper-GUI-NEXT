@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -18,7 +19,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 from unipus_helper import native_ui as ui
 from unipus_helper.paths import PROJECT_ROOT, QML_DIR
-from unipus_helper.platform_theme import register_platform_theme
+from unipus_helper.platform_theme import (PlatformInfo, expose_platform_theme,
+                                          register_platform_theme)
 
 
 class SyntaxAndQmlSmokeTests(unittest.TestCase):
@@ -37,8 +39,8 @@ class SyntaxAndQmlSmokeTests(unittest.TestCase):
     def test_all_qml_files_compile_without_errors(self):
         QQuickStyle.setStyle("Basic")
         _app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
-        register_platform_theme()
         engine = QQmlEngine()
+        expose_platform_theme(engine.rootContext(), register_platform_theme())
         engine.addImportPath(str(QML_DIR))
 
         qml_files = sorted(Path(QML_DIR).glob("*.qml"))
@@ -49,6 +51,58 @@ class SyntaxAndQmlSmokeTests(unittest.TestCase):
                 errors = [err.toString() for err in component.errors()]
                 self.assertEqual(errors, [], f"{qml_file.name} 编译报错: {errors}")
                 self.assertEqual(component.status(), QQmlComponent.Status.Ready)
+
+    def test_platform_theme_survives_replacement_qml_engine(self):
+        QQuickStyle.setStyle("Basic")
+        _app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+        with patch.dict(os.environ, {"UNIPUS_THEME": ""}):
+            platform = PlatformInfo(dark=False, theme_mode="light")
+        source = b"""import QtQuick
+            QtObject {
+                property bool dark: Theme.dark
+                property string themeId: Theme.themeId
+                property color canvas: Theme.canvas
+            }
+        """
+        engines = []
+        components = []
+        objects = []
+        try:
+            for _ in range(2):
+                engine = QQmlEngine()
+                engines.append(engine)
+                expose_platform_theme(engine.rootContext(), platform)
+                component = QQmlComponent(engine)
+                components.append(component)
+                component.setData(source, QUrl.fromLocalFile(str(QML_DIR / "ThemeReloadTest.qml")))
+                self.assertEqual(component.status(), QQmlComponent.Status.Ready,
+                                 [error.toString() for error in component.errors()])
+                instance = component.create()
+                self.assertIsNotNone(instance,
+                                     [error.toString() for error in component.errors()])
+                objects.append(instance)
+
+            light_canvas = objects[1].property("canvas")
+            platform.setAppearance("dark", True)
+            self.assertTrue(objects[1].property("dark"))
+            self.assertEqual(objects[1].property("themeId"), platform.themeId)
+            self.assertNotEqual(objects[1].property("canvas"), light_canvas)
+            ui.delete_qt_object(engines[0])
+            engines[0] = None
+            self.assertEqual(objects[1].property("themeId"), platform.themeId)
+            self.assertNotEqual(objects[1].property("canvas"), light_canvas)
+        finally:
+            for instance in objects:
+                if instance is not None:
+                    ui.delete_qt_object(instance)
+            objects.clear()
+            for component in components:
+                ui.delete_qt_object(component)
+            components.clear()
+            for engine in engines:
+                if engine is not None:
+                    ui.delete_qt_object(engine)
+            ui.delete_qt_object(platform)
 
     def test_ui_reloader_blocks_reload_while_config_open_or_task_running(self):
         QQuickStyle.setStyle("Basic")

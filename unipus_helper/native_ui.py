@@ -23,7 +23,7 @@ from shiboken6 import delete as delete_qt_object
 
 from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT, QML_DIR
-from .platform_theme import register_platform_theme
+from .platform_theme import expose_platform_theme, register_platform_theme
 from .settings import SettingsBridge, appearance_preferences, load_config as load_workbench_config
 from .task_grading import score_text
 from .workbench_controller import (WorkbenchController, api_error_body, api_error_summary,
@@ -929,6 +929,7 @@ class UiReloader(QObject):
     def _validate(self):
         engine = QQmlEngine()
         try:
+            expose_platform_theme(engine.rootContext())
             engine.addImportPath(str(QML_DIR))
             for path in sorted(QML_DIR.glob("*.qml")):
                 component = QQmlComponent(engine, QUrl.fromLocalFile(str(path)))
@@ -963,6 +964,7 @@ class UiReloader(QObject):
             new_engine = QQmlApplicationEngine()
             try:
                 context = new_engine.rootContext()
+                expose_platform_theme(context)
                 context.setContextProperty("configEditor", self._config_editor)
                 context.setContextProperty("workbench", self._bridge)
                 context.setContextProperty("taskModel", self._bridge.task_model)
@@ -1028,8 +1030,8 @@ class NativeModernGUI(WorkbenchController):
         app.setApplicationName("UnipusAI-Helper")
         app.setOrganizationName("UnipusAI-Helper")
         app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
-        # Register the platform singleton BEFORE the engine loads Main.qml so
-        # Theme.qml can pick the WinUI 3 / macOS palette from the first frame.
+        # Expose the shared platform theme before Main.qml loads so Theme.qml
+        # can pick the WinUI 3 / macOS palette from the first frame.
         platform = register_platform_theme(**appearance_preferences(load_workbench_config()))
         app.styleHints().setColorScheme(platform.color_scheme())
         configure_ui_font(app)
@@ -1049,6 +1051,7 @@ class NativeModernGUI(WorkbenchController):
 
         previous_handler = qInstallMessageHandler(qt_message)
         engine = QQmlApplicationEngine()
+        expose_platform_theme(engine.rootContext(), platform)
         bridge = NativeBridge(self)
         settings_bridge = SettingsBridge()
         config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
@@ -1149,6 +1152,7 @@ def run_setup_mode(*, close_after=None):
     config_editor = ConfigEditor(PROJECT_ROOT / "config.json")
     settings_bridge.saved.connect(app.quit)
     engine = QQmlApplicationEngine()
+    expose_platform_theme(engine.rootContext(), platform)
     engine.rootContext().setContextProperty("configEditor", config_editor)
     engine.rootContext().setContextProperty("workbench", bridge)
     engine.rootContext().setContextProperty("taskModel", bridge.task_model)

@@ -15,9 +15,23 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: Read application version
+    runs-on: ubuntu-latest
+    outputs:
+      app_version: ${{ steps.read.outputs.app_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version from source
+        id: read
+        run: python -c "from unipus_helper.version import APP_VERSION; print('app_version=' + APP_VERSION)" >> "$GITHUB_OUTPUT"
+
   build-payload:
     name: Build Windows payload (${{ matrix.mode }})
     runs-on: windows-2022
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -31,6 +45,28 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            .github/workflows/build-windows.yml
+
+      - name: Cache UPX
+        uses: actions/cache@v4
+        with:
+          path: .tools/upx
+          key: windows-upx-5.3.1-win64
+
+      - name: Cache bundled FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg/win32-x64
+          key: windows-ffmpeg-win32-x64-${{ hashFiles('scripts/fetch_ffmpeg.py') }}
+
+      - name: Cache Whisper model
+        uses: actions/cache@v4
+        with:
+          path: whisper_models/base.pt
+          key: windows-whisper-base-${{ hashFiles('scripts/fetch_whisper.py') }}
 
       - name: Verify smoke-test diagnostics
         shell: pwsh
@@ -43,20 +79,26 @@ jobs:
       - name: Install UPX
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'upx-5.3.1-win64.zip'
-          $url = 'https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip'
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          $expected = '9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04'
-          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "UPX checksum mismatch: $actual" }
-          $destination = Join-Path $env:RUNNER_TEMP 'upx'
-          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-          $upx = Get-ChildItem -LiteralPath $destination -Filter upx.exe -Recurse |
-            Select-Object -First 1 -ExpandProperty DirectoryName
-          if (-not $upx) { throw 'upx.exe missing from verified archive' }
+          $destination = Join-Path $env:GITHUB_WORKSPACE '.tools/upx'
+          $upxExecutable = Get-ChildItem -LiteralPath $destination -Filter upx.exe -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $upxExecutable) {
+            $archive = Join-Path $env:RUNNER_TEMP 'upx-5.3.1-win64.zip'
+            $url = 'https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip'
+            Invoke-WebRequest -Uri $url -OutFile $archive
+            $expected = '9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04'
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "UPX checksum mismatch: $actual" }
+            New-Item -ItemType Directory -Path $destination -Force | Out-Null
+            Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+            $upxExecutable = Get-ChildItem -LiteralPath $destination -Filter upx.exe -Recurse |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $upxExecutable) { throw 'upx.exe missing from verified archive' }
+          $upx = Split-Path -Parent $upxExecutable
           $upx | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           'UNIPUS_ENABLE_UPX=1' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & (Join-Path $upx 'upx.exe') --version
+          & $upxExecutable --version
 
       - name: Install dependencies
         shell: pwsh
@@ -96,7 +138,7 @@ jobs:
       - name: Upload payload for packaging jobs
         uses: actions/upload-artifact@v4
         with:
-          name: windows-payload-${{ matrix.mode }}
+          name: windows-payload-${{ needs.version.outputs.app_version }}-${{ matrix.mode }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -112,7 +154,7 @@ jobs:
 
   portable:
     name: Package portable build (${{ matrix.mode }})
-    needs: build-payload
+    needs: [version, build-payload]
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -131,7 +173,7 @@ jobs:
       - name: Download payload
         uses: actions/download-artifact@v4
         with:
-          name: windows-payload-${{ matrix.mode }}
+          name: windows-payload-${{ needs.version.outputs.app_version }}-${{ matrix.mode }}
           path: dist
 
       - name: Create compressed portable ZIP
@@ -143,14 +185,14 @@ jobs:
       - name: Upload portable build
         uses: actions/upload-artifact@v4
         with:
-          name: windows-portable-${{ matrix.mode }}
+          name: windows-portable-${{ needs.version.outputs.app_version }}-${{ matrix.mode }}
           path: installer/*.zip
           if-no-files-found: error
           compression-level: 0
 
   installer:
     name: Package installer (${{ matrix.mode }})
-    needs: build-payload
+    needs: [version, build-payload]
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -169,7 +211,7 @@ jobs:
       - name: Download payload
         uses: actions/download-artifact@v4
         with:
-          name: windows-payload-${{ matrix.mode }}
+          name: windows-payload-${{ needs.version.outputs.app_version }}-${{ matrix.mode }}
           path: dist
 
       - name: Install Inno Setup 6
@@ -189,7 +231,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: windows-installer-${{ matrix.mode }}
+          name: windows-installer-${{ needs.version.outputs.app_version }}-${{ matrix.mode }}
           path: installer/*Setup*win-x64-${{ matrix.mode }}.exe
           if-no-files-found: error
           compression-level: 0
@@ -197,7 +239,7 @@ jobs:
   publish:
     name: Publish Windows packages
     if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release
-    needs: [portable, installer]
+    needs: [version, portable, installer]
     runs-on: windows-2022
     steps:
       - name: Download portable packages

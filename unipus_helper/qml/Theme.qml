@@ -1,6 +1,5 @@
 pragma Singleton
 import QtQuick
-import UnipusAI.Platform 1.0
 
 // One codebase, three platform-adaptive looks:
 //   Windows  -> WinUI 3 / Fluent (soft layers and a system accent)

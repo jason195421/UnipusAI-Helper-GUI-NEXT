@@ -22,8 +22,7 @@ import os
 import platform as _platform
 import shutil
 import sys as _sys
-
-APP_VERSION = "3.9.31"
+from unipus_helper.version import APP_VERSION
 
 BUILD_MODE = os.environ.get("UNIPUS_BUILD_MODE", "release").strip().lower()
 if BUILD_MODE not in ("debug", "release"):

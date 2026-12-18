@@ -34,6 +34,7 @@ from typing import List, Optional, Dict, Any, Tuple, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from unipus_helper.paths import PROJECT_ROOT
+from unipus_helper.version import APP_VERSION
 
 BASE_DIR = str(PROJECT_ROOT)
 
@@ -239,8 +240,6 @@ from unipus_helper.text_matching import keyword_positions
 gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
-
-APP_VERSION = "3.9.31"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"

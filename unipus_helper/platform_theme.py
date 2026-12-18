@@ -6,8 +6,8 @@ One QML codebase serves three looks:
 * macOS    -> Aqua (vibrancy-like sidebar, system blue, PingFang SC)
 * Linux    -> neutral dark fallback
 
-The chosen palette is exposed to QML as a registered singleton
-(import UnipusAI.Platform 1.0). Appearance preferences can change at runtime;
+The chosen palette is exposed to each QML engine as a shared context object.
+Appearance preferences can change at runtime;
 set UNIPUS_THEME=dark|light (or UNIPUS_ACCENT=#rrggbb) to override them.
 Motion follows Qt's accessibility hints when available; set
 UNIPUS_REDUCED_MOTION=1 to disable nonessential animation on any Qt version.
@@ -20,10 +20,6 @@ import sys
 
 from PySide6.QtCore import Property, QObject, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication
-from PySide6.QtQml import qmlRegisterSingletonInstance
-
-URI = "UnipusAI.Platform"
-TYPE_NAME = "PlatformInfo"
 
 
 def is_windows() -> bool:
@@ -260,11 +256,10 @@ class PlatformInfo(QObject):
 
 
 _PLATFORM_INFO = None
-_REGISTERED = False
 
 
 def set_appearance(theme_mode: str, animations_enabled: bool):
-    """Preview preferences only when a GUI has registered the singleton."""
+    """Preview preferences when the shared GUI theme object exists."""
     if _PLATFORM_INFO is not None:
         _PLATFORM_INFO.setAppearance(theme_mode, animations_enabled)
 
@@ -272,16 +267,24 @@ def set_appearance(theme_mode: str, animations_enabled: bool):
 def register_platform_theme(dark: bool | None = None, accent: str | None = None,
                             *, theme_mode: str = "system",
                             animations_enabled: bool = True):
-    """Register (once) the singleton and return it; keeps Python ownership."""
-    global _PLATFORM_INFO, _REGISTERED
+    """Create once and return the shared Python theme object."""
+    global _PLATFORM_INFO
     if _PLATFORM_INFO is None:
         _PLATFORM_INFO = PlatformInfo(
             dark=dark, accent=accent, theme_mode=theme_mode,
             animations_enabled=animations_enabled,
         )
-    if not _REGISTERED:
-        qmlRegisterSingletonInstance(
-            PlatformInfo, URI, 1, 0, TYPE_NAME, _PLATFORM_INFO
-        )
-        _REGISTERED = True
     return _PLATFORM_INFO
+
+
+def expose_platform_theme(context, platform_info=None):
+    """Expose the shared theme object to one QML engine's root context.
+
+    A context property can be shared by the old and replacement engines during
+    hot reload. ``qmlRegisterSingletonInstance`` rejects that overlapping
+    lifetime and leaves the new engine's theme properties undefined.
+    """
+    if platform_info is None:
+        platform_info = register_platform_theme()
+    context.setContextProperty("PlatformInfo", platform_info)
+    return platform_info

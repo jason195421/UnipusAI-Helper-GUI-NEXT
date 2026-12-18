@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import UnipusAI.Platform 1.0
 
 // 工作台内置「设置」页：替代原来的独立 PyQt5 / Fluent 配置编辑器。
 // 与主界面共用 PySide6 / Qt Quick 及 Theme 单例，只发布一个程序。

@@ -31,7 +31,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-APP_VERSION = "3.9.19"
+sys.path.insert(0, str(ROOT))
+from unipus_helper.version import APP_VERSION
+
 DIST = ROOT / "dist"
 INSTALLER_DIR = ROOT / "installer"
 ISS = INSTALLER_DIR / "UnipusAI-Helper.iss"
