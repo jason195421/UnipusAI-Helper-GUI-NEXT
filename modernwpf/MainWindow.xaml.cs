@@ -10,6 +10,7 @@ using System.Windows.Threading;
 using System.Windows.Controls.Primitives;
 using ModernWpf;
 using ModernWpf.Controls;
+using WpfWrapPanel = System.Windows.Controls.WrapPanel;
 
 namespace UnipusAIHelper.UI;
 
@@ -102,7 +103,7 @@ public partial class MainWindow : Window
             StatusText.Text = Str(_state, "status");
             if (_page == "home") PageHost.Content = CreateScroll(BuildHome());
             if (_page == "tasks") UpdateTaskRows();
-            if (_page == "logs") BuildLogs();
+            if (_page == "logs") PageHost.Content = BuildLogs();
         }
         catch (Exception ex)
         {
@@ -142,7 +143,7 @@ public partial class MainWindow : Window
             "logs" => "查看最近的自动化运行记录", _ => "账号、模型与学习偏好" };
         PageHost.Content = key switch {
             "home" => CreateScroll(BuildHome()), "tasks" => CreateScroll(BuildTasks()),
-            "logs" => CreateScroll(BuildLogs()), _ => CreateScroll(BuildSettings()) };
+            "logs" => BuildLogs(), _ => CreateScroll(BuildSettings()) };
     }
 
     private static ScrollViewer CreateScroll(UIElement child) => new() { Content = child, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -183,7 +184,7 @@ public partial class MainWindow : Window
         status.Children.Add(Heading("运行状态"));
         status.Children.Add(Body(Str(_state, "status", "等待登录"), 20));
         status.Children.Add(Body("模型 · " + Str(_state, "model", "未配置") + "     版本 · " + Str(_state, "version")));
-        var buttons = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
+        var buttons = new WpfWrapPanel { Margin = new Thickness(0, 14, 0, 0) };
         buttons.Children.Add(ActionButton("扫描全部课程", () => Run("/action", new { action = "scan" }), true));
         buttons.Children.Add(ActionButton("扫描当前单元", () => Run("/action", new { action = "scan_unit" })));
         buttons.Children.Add(ActionButton("处理已选任务", () => Run("/action", new { action = "run" })));
@@ -197,7 +198,7 @@ public partial class MainWindow : Window
             ? $"{Str(study, "taskTitle")} · 已学习 {Str(study, "elapsedText")} · 剩余 {Str(study, "remainingText")}" +
               (Bool(study, "paused") ? " · 已暂停" : "") + (Bool(study, "submitting") ? " · 正在作答提交" : "")
             : "选择课程任务后创建计划，或直接为浏览器当前题页计时。"));
-        var studyButtons = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var studyButtons = new WpfWrapPanel { Margin = new Thickness(0, 10, 0, 0) };
         var previousMinutes = _studyMinutes?.Value ?? 30;
         if (previousMinutes < 1 || previousMinutes > 1440) previousMinutes = 30;
         _studyMinutes = new NumberBox { Minimum = 1, Maximum = 1440,
@@ -243,7 +244,7 @@ public partial class MainWindow : Window
     private UIElement BuildTasks()
     {
         var stack = PageStack();
-        var toolbar = new WrapPanel();
+        var toolbar = new WpfWrapPanel();
         _search = new TextBox { Width = 250, Margin = new Thickness(0, 0, 8, 8), ToolTip = "搜索任务" };
         _search.TextChanged += (_, _) => UpdateTaskRows();
         _unitFilter = new ComboBox { Width = 190, Margin = new Thickness(0, 0, 8, 8) };
@@ -256,7 +257,7 @@ public partial class MainWindow : Window
         toolbar.Children.Add(ActionButton("选择未完成", () => SelectVisible("pending")));
         toolbar.Children.Add(ActionButton("清除选择", () => SelectVisible("none")));
         stack.Children.Add(toolbar);
-        var options = new WrapPanel();
+        var options = new WpfWrapPanel();
         var exclude = new CheckBox { Content = "排除不计分任务", IsChecked = Bool(_state, "excludeUngraded") };
         exclude.Checked += (_, _) => Run("/exclude-ungraded", new { enabled = true });
         exclude.Unchecked += (_, _) => Run("/exclude-ungraded", new { enabled = false });
@@ -276,7 +277,7 @@ public partial class MainWindow : Window
         var query = _search?.Text?.Trim() ?? "";
         var unit = _unitFilter?.SelectedItem?.ToString() ?? "全部单元";
         var filter = _statusFilter?.SelectedIndex ?? 0;
-        return Arr(_state, "tasks").Where(t =>
+        return Arr(_state, "tasks").OfType<JsonNode>().Where(t =>
             (unit == "全部单元" || Str(t, "unit") == unit) &&
             (query.Length == 0 || (Str(t, "title") + " " + Str(t, "section") + " " + Str(t, "unit")).Contains(query, StringComparison.CurrentCultureIgnoreCase)) &&
             (filter == 0 || filter == 1 && Str(t, "status") != "done" || filter == 2 && Str(t, "status") == "done" || filter == 3 && Bool(t, "required"))).ToList();
@@ -290,7 +291,7 @@ public partial class MainWindow : Window
         if (_unitFilter != null && (_unitFilter.Items.Count != units.Count + 1 || _unitFilter.Items.Cast<string>().Skip(1).Where((u, i) => i >= units.Count || u != units[i]).Any()))
         {
             _unitFilter.Items.Clear(); _unitFilter.Items.Add("全部单元"); foreach (var item in units) _unitFilter.Items.Add(item);
-            _unitFilter.SelectedItem = units.Contains(selected) ? selected : "全部单元";
+            _unitFilter.SelectedItem = units.Contains(selected ?? "") ? selected : "全部单元";
         }
         _taskRows.Children.Clear();
         foreach (var task in FilteredTasks())
@@ -313,12 +314,12 @@ public partial class MainWindow : Window
 
     private void SelectVisible(string mode) => Run("/selection/mode", new { mode, ids = FilteredTasks().Select(t => Str(t, "id")).ToArray() });
 
-    private void BuildLogs()
+    private ScrollViewer BuildLogs()
     {
-        if (_page != "logs") return;
+        if (_page != "logs") return CreateScroll(new StackPanel());
         var oldOffset = (PageHost.Content as ScrollViewer)?.VerticalOffset ?? 0;
         var stack = PageStack();
-        var actions = new WrapPanel();
+        var actions = new WpfWrapPanel();
         actions.Children.Add(ActionButton("复制日志", () => {
             Clipboard.SetText(string.Join(Environment.NewLine, Arr(_state, "logs").Select(x => Str(x, "time") + "  " + Str(x, "message")))); SetNotice("日志已复制");
         }));
@@ -328,8 +329,8 @@ public partial class MainWindow : Window
         foreach (var item in Arr(_state, "logs").Reverse())
             stack.Children.Add(Card(Body(Str(item, "time") + "   " + Str(item, "message"))));
         var viewer = CreateScroll(stack);
-        PageHost.Content = viewer;
         viewer.Dispatcher.BeginInvoke(() => viewer.ScrollToVerticalOffset(oldOffset), DispatcherPriority.Loaded);
+        return viewer;
     }
 
     private UIElement BuildSettings()
@@ -350,7 +351,7 @@ public partial class MainWindow : Window
         AddCheck(options, "animations_enabled", "启用界面动画");
         AddCheck(options, "update_check", "启动时检查更新");
         stack.Children.Add(Card(options));
-        var actions = new WrapPanel();
+        var actions = new WpfWrapPanel();
         actions.Children.Add(ActionButton("保存设置", SaveSettings, true));
         actions.Children.Add(ActionButton("检测 API", () => Run("/test-api")));
         stack.Children.Add(actions);
