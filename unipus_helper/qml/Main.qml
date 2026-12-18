@@ -420,12 +420,24 @@ ApplicationWindow {
                             color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight
                         }
                         ActionButton {
-                            objectName: "startStudy"; visible: !studyPanel.study.running && !studyPanel.study.available
+                            objectName: "startStudy"
+                            visible: !studyPanel.study.running && !studyPanel.study.available
+                                && summary.selected > 0
                             text: "开始学习时长"
                             iconName: "play"; primary: !studyPanel.study.available
                             enabled: window.appState.ready && !window.busy && summary.selected > 0
                             hint: "按课程目录顺序分配总时长，过短时抽样，过长时轮播"
                             onClicked: workbench.startStudy(studyMinutes.value,
+                                studyAutoSubmit.checked, studyMuteMedia.checked)
+                        }
+                        ActionButton {
+                            objectName: "startCurrentStudy"
+                            visible: !studyPanel.study.running && !studyPanel.study.available
+                            text: "仅挂当前页"; iconName: "page"
+                            primary: summary.selected === 0
+                            enabled: window.appState.ready && !window.busy
+                            hint: "在浏览器当前打开的题目页计时，可选择挂满后作答提交"
+                            onClicked: workbench.startCurrentStudy(studyMinutes.value,
                                 studyAutoSubmit.checked, studyMuteMedia.checked)
                         }
                         ActionButton {

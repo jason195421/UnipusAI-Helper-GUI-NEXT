@@ -659,6 +659,13 @@ class NativeBridge(QObject):
         self._result(result)
         return bool(result.get("ok"))
 
+    @Slot(int, bool, bool, result=bool)
+    def startCurrentStudy(self, minutes, auto_submit, mute_media):
+        result = self.controller.create_current_study_plan(
+            minutes, auto_submit=auto_submit, mute_media=mute_media)
+        self._result(result)
+        return bool(result.get("ok"))
+
     @Slot(result=bool)
     def resumeStudy(self):
         result = self.controller.resume_study()

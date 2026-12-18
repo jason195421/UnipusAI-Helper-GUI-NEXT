@@ -10521,7 +10521,26 @@ class DiscussionBoardHandler(ContentHandler):
                     if isinstance(val, str) and not val:
                         return True
                 except Exception:
-                    pass
+                    # A successful post can rerender the discussion form and detach
+                    # the original textarea. Confirm against the live form instead.
+                    try:
+                        cleared = self.driver.execute_script("""
+                            const selectors = [
+                                '.discussion-view .ds-discussion-bottom textarea',
+                                '.discussion-course-page-sdk .ds-discussion-bottom textarea',
+                                '.ds-discussion-bottom textarea',
+                                'textarea[placeholder*="评论"]',
+                                '.ds-discussion-reply textarea'
+                            ];
+                            const areas = selectors.flatMap(selector =>
+                                [...document.querySelectorAll(selector)]);
+                            const area = areas.find(node => node && node.getClientRects().length);
+                            return !!area && !(area.value || '').trim();
+                        """)
+                        if cleared:
+                            return True
+                    except Exception:
+                        pass
             return False
         except Exception:
             return False
@@ -12059,6 +12078,12 @@ class AISolver:
         if outcome == 'skipped_no_ai':
             return 'skipped_no_ai'
         if outcome == 'skipped':
+            return 'skipped_no_answer'
+        parser = getattr(self, 'parser', None)
+        if (getattr(parser, 'non_answer_containers', 0) > 0
+                and not getattr(parser, 'incomplete', False)
+                and not self._page_needs_answer()):
+            self._last_tab_outcome = 'skipped'
             return 'skipped_no_answer'
         return 'error'
 
