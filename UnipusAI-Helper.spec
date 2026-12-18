@@ -63,6 +63,13 @@ def _ffmpeg_platform_id():
 
 
 datas = [('unipus_helper/qml', 'unipus_helper/qml')]
+if _sys.platform == 'win32':
+    _modernwpf_publish = os.path.join('modernwpf', 'publish')
+    if os.path.isdir(_modernwpf_publish):
+        datas.append((_modernwpf_publish, 'modernwpf'))
+        datas.append((os.path.join('modernwpf', 'LICENSE.txt'), 'modernwpf'))
+    else:
+        print('[spec] ERROR: Windows ModernWpf payload missing; run dotnet publish first')
 datas += collect_data_files('whisper')
 datas += collect_data_files('selenium')
 

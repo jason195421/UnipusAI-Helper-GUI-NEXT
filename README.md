@@ -10,7 +10,7 @@
 
 <p align="center">  
   <img alt="Version" src="https://img.shields.io/badge/version-3.9.31-2561C7">
-  <img alt="GUI" src="https://img.shields.io/badge/gui-Qt_Quick-2561C7">
+  <img alt="GUI" src="https://img.shields.io/badge/gui-ModernWPF%20%2F%20Qt%20Quick-2561C7">
   <img alt="Browser" src="https://img.shields.io/badge/browser-Selenium-43B02A">
   <img alt="AI" src="https://img.shields.io/badge/api-OpenAI%20Compatible-111111">
   <img src="https://img.shields.io/badge/license-AGPLv3-blue.svg" alt="License">
@@ -32,7 +32,7 @@
 - **提交限流保护**：识别平台提交频率限制（600001/600002），暂停批量任务并保留当前勾选、暂不回读目录进度，任务行以错误色标出「提交限流」状态，避免持续触发限流。
 - **外观开关**：在「设置 → 外观与动效」切换深色模式、恢复跟随系统，或开关界面动画；更改即时预览，点击「保存设置」后重启仍保留。
 - **轻量动效**：页面淡入、按钮按压、任务勾选与进度平滑过渡；支持可用的系统「减少动态效果」偏好，也可设置 `UNIPUS_REDUCED_MOTION=1` 强制关闭动效，`UNIPUS_THEME=dark|light` 可固定主题。
-- **平台自适应界面**：Windows 采用 WinUI 3 / Fluent 风格（Mica 渐变、圆角、系统强调色、浅/深色跟随系统），macOS 采用原生 Aqua 风格，一套 Qt Quick 界面按平台自动切换。
+- **平台原生界面**：Windows 桌面版使用 ModernWPF 控件与 Fluent 主题，macOS 使用 Qt Quick / QML 自适应界面；两端共享 Python 任务控制器。
 - **内置 FFmpeg**：语音识别所需的 `ffmpeg` / `ffprobe` 随程序打包，启动时自动加入 PATH，无需联网下载或手工安装。
 - **双版本构建**：桌面平台提供 **release**（纯 GUI、无终端窗口）与 **debug**（保留控制台输出便于排错）两种构建，由 `UNIPUS_BUILD_MODE` 一键切换；release 版启动时自动把标准输出/错误重定向到日志文件，致命错误改为系统弹窗。
 - **安装包发布**：Windows 分开构建 Inno Setup 安装版与便携版；便携 ZIP 使用最高 Deflate 压缩，PyInstaller 可执行文件使用经 SHA-256 校验的 UPX 压缩；macOS 用 `hdiutil` 生成 `.dmg`（release 为可拖入「应用程序」的 `.app`，debug 附带 `Run-Debug.command`）。
@@ -64,11 +64,13 @@ UnipusAI-Helper/
 │   ├── task_grading.py       # 计分状态识别与筛选
 │   ├── workbench_controller.py # 任务状态、调度与日志
 │   ├── native_ui.py          # Python / QML 桥接
+│   ├── modern_wpf_host.py    # Windows ModernWPF 客户端与本机接口
 │   ├── settings.py            # 配置读写与内置设置页桥接
 │   ├── paths.py              # 项目与资源路径
 │   ├── ffmpeg_runtime.py      # 内置 FFmpeg 定位与 PATH 注入
 │   ├── platform_theme.py     # 平台 / 明暗 / 强调色检测（注入 QML）
 │   └── qml/                  # 原生界面组件、主题与图标
+├── modernwpf/                 # Windows ModernWPF 界面（.NET 10 WPF）
 ├── android/                   # Android 原生界面、WebView 内核与 APK 构建配置
 ├── ffmpeg/                    # 内置 FFmpeg 二进制（脚本下载生成，不提交）
 ├── scripts/                   # fetch_ffmpeg.py / build_variant.py / smoke_test.py 等
@@ -149,9 +151,9 @@ brew install --cask microsoft-edge      # 默认后端（FFmpeg、Whisper 已内
 首次双击若提示「无法打开」，右键 →「打开」，或在终端补一下执行权限：
 `chmod +x scripts/config.sh scripts/UnipusAI-Helper.command`。
 
-原生工作台保留系统标题栏与窗口操作：Windows 使用系统边框并采用 WinUI 3 / Fluent
-风格（Mica 渐变、圆角、系统强调色、浅/深色跟随系统），macOS 使用系统红绿灯与原生
-Aqua 风格；同一套 Qt Quick / QML 界面按平台自动切换配色、圆角与字体。
+Windows 桌面版由 ModernWPF 窗口呈现工作台、课程任务、运行日志和设置页，Python 后台
+通过仅监听本机回环地址的随机令牌接口提供任务状态与操作。macOS 使用系统红绿灯与原生
+Aqua 风格的 Qt Quick / QML 界面。Windows 构建会将 ModernWPF 客户端一并打包。
 
 ---
 

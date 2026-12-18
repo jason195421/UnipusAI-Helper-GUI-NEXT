@@ -38,6 +38,9 @@ whisper_models/*
 
 # Build toolchains / installer outputs
 .tools/
+modernwpf/bin/
+modernwpf/obj/
+modernwpf/publish/
 .gradle/
 .cxx/
 android/local.properties

@@ -42,6 +42,7 @@ DEFAULT_CONFIG = {
     "tts_proxy": "",
     "screenshot": False,
     "answer_api_enabled": True,
+    "update_check": True,
     "theme_mode": "system",
     "animations_enabled": True,
     # 浏览器后端：edge（默认）/ chrome，见 unipus_helper/browser.py
@@ -122,7 +123,7 @@ def normalize_config(data):
     low, high, canonical = parse_target_accuracy(data.get("target_accuracy", "100"))
     out["target_accuracy"] = canonical
     out["skip_record_mode"] = normalize_skip_record_mode(data.get("skip_record_mode", "off"))
-    for key in ("debug_mode", "screenshot", "answer_api_enabled"):
+    for key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
         value = data.get(key, DEFAULT_CONFIG[key])
         out[key] = value is True or (
             isinstance(value, str) and value.casefold() == "true"
