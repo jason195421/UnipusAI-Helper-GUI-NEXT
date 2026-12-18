@@ -148,6 +148,7 @@ Item {
                 color: row.status === "done" ? Theme.successSurface
                        : row.status === "doing" ? Theme.navigation
                        : row.status === "needs_upload" ? Theme.warningSurface
+                       : row.statusName.indexOf("提交限流") >= 0 ? Theme.errorSurface
                        : Theme.raised
                 border.width: row.status === "done" || row.status === "needs_upload" ? 0 : 1
                 border.color: Theme.line
@@ -156,6 +157,7 @@ Item {
                     color: row.status === "done" ? Theme.success
                            : row.status === "doing" ? Theme.accent
                            : row.status === "needs_upload" ? Theme.warning
+                           : row.statusName.indexOf("提交限流") >= 0 ? Theme.error
                            : Theme.secondary
                 }
             }

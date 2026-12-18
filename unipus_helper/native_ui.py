@@ -652,6 +652,29 @@ class NativeBridge(QObject):
         self._result(result)
         return bool(result.get("ok"))
 
+    @Slot(int, bool, bool, result=bool)
+    def startStudy(self, minutes, auto_submit, mute_media):
+        result = self.controller.create_study_plan(
+            minutes, auto_submit=auto_submit, mute_media=mute_media)
+        self._result(result)
+        return bool(result.get("ok"))
+    def resumeStudy(self):
+        result = self.controller.resume_study()
+        self._result(result)
+        return bool(result.get("ok"))
+
+    @Slot(bool)
+    def pauseStudy(self, paused):
+        self._result(self.controller.pause_study(paused))
+
+    @Slot()
+    def skipStudySegment(self):
+        self._result(self.controller.skip_study_segment())
+
+    @Slot()
+    def clearStudyPlan(self):
+        self._result(self.controller.clear_study_plan())
+
     @Slot()
     def stop(self):
         self._result(self.controller.stop())
@@ -700,7 +723,7 @@ class NativeBridge(QObject):
         statuses = {"done": "已完成", "doing": "进行中", "todo": "未开始", "unknown": "待确认",
                     "needs_upload": "待上传"}
         rows = [dict(t, taskId=t["id"], chosen=t["selected"], isRequired=t["required"],
-                     statusName=statuses.get(t["status"], "待确认"),
+                     statusName=t.get("statusText") or statuses.get(t["status"], "待确认"),
                      scoreText=f'{score_text(t.get("score"))} 分' if t.get("score") is not None else "",
                      scoreAbnormal=bool(t.get("score_abnormal")),
                      selectable=not (state["excludeUngraded"] and t["scored"] is False))

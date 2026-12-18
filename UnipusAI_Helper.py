@@ -240,7 +240,7 @@ gui_log_queue = queue.Queue()
 
 DEBUG_MODE = False
 
-APP_VERSION = "3.9.23"
+APP_VERSION = "3.9.31"
 
 DEFAULT_LOGIN_URL = "https://uai.unipus.cn/sso/index.html?service=https%3A%2F%2Fucloud.unipus.cn%2Fhome"
 UCLOUD_HOME_URL = "https://ucloud.unipus.cn/home"
@@ -558,6 +558,8 @@ class Question:
     is_evaluation: bool = False
     question_id: str = ""
     group_key: str = ""
+    speaking_intent: Optional[str] = None
+    recording_limit_seconds: Optional[float] = None
 
     @property
     def answer_count(self) -> int:
@@ -582,6 +584,8 @@ class Question:
 
     @property
     def needs_speech_script(self) -> bool:
+        if self.speaking_intent in ("answer", "unknown"):
+            return True
         items = self.record_items or []
         if not items:
             return False
@@ -600,6 +604,108 @@ class Question:
 
 CJK_HINT_PATTERN = re.compile(r'[（(]\s*([\u4e00-\u9fa5][^（）()]{0,40}?)\s*[）)]')
 CJK_CHAR_PATTERN = re.compile(r'[\u4e00-\u9fa5]')
+
+
+SPEAKING_READ_PATTERN = re.compile(
+    r'\b(?:listen\s+(?:and|then)\s+repeat|(?:repeat|read)\s+after|repeat\s+the|'
+    r'read(?:\s+[^.!?]{1,60})?\s+aloud|imitate|shadow\s+the|'
+    r'practice\s+(?:the\s+)?pronunciation)\b|跟读|朗读|模仿发音', re.I)
+SPEAKING_ANSWER_PATTERN = re.compile(
+    r'\b(?:answer\s+(?:the\s+|these\s+|each\s+|following\s+)*(?:questions?|prompts?)|'
+    r'respond\s+to|talk\s+(?:about|on)|(?:express|give|share)\s+your\s+'
+    r'(?:opinions?|views?|ideas?|experiences?|thoughts?)|retell|describe\s+'
+    r'(?:a|an|the|your|this)|introduce\s+yourself|in\s+your\s+own\s+words)\b|'
+    r'回答问题|用自己的话|谈谈|复述|看图说话|表达观点', re.I)
+
+
+def infer_speaking_intent(directions: str) -> Optional[str]:
+    """按题目指令区分朗读与自主回答，双重匹配时交由 AI 判断。"""
+    text = re.sub(r'\s+', ' ', str(directions or '')).strip()
+    if not text:
+        return None
+    read = bool(SPEAKING_READ_PATTERN.search(text))
+    answer = bool(SPEAKING_ANSWER_PATTERN.search(text))
+    if read and answer:
+        return 'unknown'
+    if answer:
+        return 'answer'
+    if read:
+        return 'read'
+    return None
+
+
+def parse_recording_limit_seconds(directions: str = '', timer_text: str = '') -> Optional[float]:
+    """读取题目明确给出的录音时长，不把准备时长误认作录音上限。"""
+    for line in str(timer_text or '').splitlines():
+        labeled = re.search(r'(?:录音时长|作答时长)\s*[:：]?\s*(\d{1,2}):([0-5]\d)', line)
+        if labeled:
+            seconds = int(labeled.group(1)) * 60 + int(labeled.group(2))
+            if seconds > 0:
+                return float(seconds)
+        bare = re.fullmatch(r'\s*(\d{1,2}):([0-5]\d)\s*', line)
+        if bare:
+            seconds = int(bare.group(1)) * 60 + int(bare.group(2))
+            if seconds > 0:
+                return float(seconds)
+
+    amount = r'(one|two|three|\d+(?:\.\d+)?)'
+    unit = r'(minutes?|mins?|seconds?|secs?|分钟|分|秒)'
+    text = str(directions or '')
+    match = re.search(
+        r'(?:no more than|up to|within|at most|limited to|(?:speak|talk|record) for|'
+        r'不超过|至多|最多|限时|录音时长|作答时长)\s*[:：]?\s*' + amount +
+        r'\s*' + unit + r'(?:内|以内)?',
+        text, re.I)
+    if not match:
+        match = re.search(r'\b' + amount + r'\s*' +
+                          r'(minutes?|mins?|seconds?|secs?)\s+to\s+(?:speak|talk|record)\b',
+                          text, re.I)
+    if not match:
+        return None
+    raw = match.group(1).lower()
+    value = float(raw) if raw not in ('one', 'two', 'three') else {'one': 1, 'two': 2, 'three': 3}[raw]
+    unit_text = match.group(2).lower()
+    return value * (60 if unit_text.startswith(('m', '分')) else 1)
+
+
+def speaking_script_target_seconds(limit: Optional[float], target: float = 89.0) -> float:
+    if limit is None or float(limit) <= 0:
+        return float(target)
+    value = max(1.0, min(float(target), float(limit) * 0.85, float(limit) - 3.0))
+    return value
+
+
+def parse_speaking_decision(raw: str, stem: str = '') -> Optional[Dict[str, str]]:
+    value = (raw or '').strip()
+    value = re.sub(r'^```(?:json)?\s*|\s*```$', '', value, flags=re.I).strip()
+    try:
+        result = json.loads(value)
+    except (TypeError, ValueError):
+        # Some compatible models wrap the JSON in a short preamble. Accept only
+        # one complete JSON object so prose cannot silently become a script.
+        match = re.search(r'\{\s*"mode"\s*:[\s\S]*?\}', value)
+        if not match:
+            return None
+        try:
+            result = json.loads(match.group(0))
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(result, dict):
+        return None
+    mode = result.get('mode')
+    if mode == 'read':
+        return {'mode': 'read', 'script': ''}
+    if mode != 'answer' or not isinstance(result.get('script'), str):
+        return None
+    script = AnswerExecutor._clean_extracted_answer(result['script']) if 'AnswerExecutor' in globals() else result['script'].strip()
+    script = re.sub(r'^```[a-zA-Z]*\s*|\s*```$', '', script).strip()
+    script = re.sub(r'^(?:口语稿|参考答案|Answer|Script)\s*[:：]\s*', '', script, flags=re.I)
+    script = re.sub(r'[*_`#>]+', ' ', script)
+    script = re.sub(r'\s+', ' ', script).strip()
+    letters = lambda text: re.sub(r'[^a-z]', '', str(text or '').lower())
+    if not script or not re.search(r'[A-Za-z]{2}', script) or letters(script) == letters(stem):
+        return None
+    return {'mode': 'answer', 'script': script}
 
 EXPRESSION_BANK_PATTERN = re.compile(
     r'expressions?\s+given\s+below|fill\s+in\s+the\s+blanks\s+with\s+the\s+expressions',
@@ -1705,10 +1811,13 @@ class QuestionParser:
     def _is_discussion_board_page(self) -> bool:
         try:
             strong_indicators = [
+                '.discussion-view',
                 '.discussion-course-page-sdk',
                 '.discussion-title',
+                '.ds-discussion-title',
                 '.ds-discussion-bottom-textArea-container',
-                '.discussion-cloud-recordList'
+                '.discussion-cloud-recordList',
+                '.discussion-cloud-recordList-title'
             ]
 
             score = 0
@@ -1730,6 +1839,18 @@ class QuestionParser:
         if self._is_discussion_board_page():
             print("     检测到讨论板页面，跳过")
             return []
+
+        homework_questions = []
+        try:
+            homework_questions = [container for container in self.driver.find_elements(
+                By.CSS_SELECTOR,
+                '.question-common-abs-question-container .unipus-test-layout .question-abs-question')
+                if self._is_really_visible(container)]
+        except Exception:
+            homework_questions = []
+        if homework_questions:
+            print(f"     找到 {len(homework_questions)} 道新版作业混合题")
+            return homework_questions
 
         role_play = [c for c in self.driver.find_elements(
             By.CSS_SELECTOR, '.layoutBody-container')
@@ -1766,6 +1887,15 @@ class QuestionParser:
             return dub_containers
 
         record_containers = self._find_record_containers()
+        try:
+            timed_personal = [container for container in self.driver.find_elements(
+                By.CSS_SELECTOR, '.p-oral-personal-state')
+                if container.is_displayed() and container.find_elements(
+                    By.CSS_SELECTOR, '.p-oral-personal-state-flow-wrapper .button-start')]
+        except Exception:
+            timed_personal = []
+        record_containers.extend(container for container in timed_personal
+                                 if container not in record_containers)
         if record_containers:
             print(f"     找到 {len(record_containers)} 个跟读录音题容器")
             return record_containers
@@ -2680,6 +2810,7 @@ ANSWER_WIDGET_SELECTORS = (
     '.question-common-abs-textmatch .input-wrapper',
     '.record-icon.button-record',
     '.button-record',
+    '.p-oral-personal-state-flow-wrapper .button-start',
     '.blank-item',
     '[class*="cloze"]',
     '[class*="fill-blank"]',
@@ -2715,6 +2846,23 @@ def find_record_buttons(driver, scope=None) -> List[Any]:
         if usable:
             return usable
     return []
+
+
+def recording_limit_for_element(driver, root, directions: str = '') -> Optional[float]:
+    """Read a visible recording limit from the question DOM and its directions."""
+    timer_text = ''
+    if driver is not None and root is not None:
+        try:
+            timer_text = driver.execute_script("""
+                const root = arguments[0];
+                if (!root) return '';
+                return [...root.querySelectorAll('.count-down-time, [class*="i-record-count-down_title-wrapper"]')]
+                    .map(el => (el.innerText || el.textContent || '').trim())
+                    .filter(Boolean).join('\\n');
+            """, root) or ''
+        except Exception:
+            timer_text = ''
+    return parse_recording_limit_seconds(directions, timer_text)
 
 
 VOCAB_PAIRS_JS = r"""
@@ -3191,10 +3339,32 @@ return (function (root, idx, selectors) {
     (row.matches && row.matches('.item') ? row.querySelector('.score') : null) ||
     scope.querySelector('.score_layout');
   const text = node ? ((node.innerText || node.textContent || '').trim()) : '';
-  const match = text.match(/(\d{1,3})/);
+  const match = text.match(/(\d{1,3}(?:\.\d+)?)/);
   const icon = row.querySelector(sel);
-
-  const stop = !!(icon && icon.querySelector('svg rect[fill="currentColor"]'));
+  let reactRecording = null;
+  if (icon) {
+    try {
+      const fiberKey = Object.keys(icon).find(key => key.startsWith('__reactFiber'));
+      let fiber = fiberKey ? icon[fiberKey] : null;
+      let depth = 0;
+      while (fiber && depth++ < 6) {
+        const props = fiber.memoizedProps;
+        if (props && typeof props.isRecording === 'boolean') {
+          reactRecording = props.isRecording;
+          break;
+        }
+        fiber = fiber.return;
+      }
+    } catch (e) {}
+  }
+  const stop = reactRecording !== null ? reactRecording : !!(
+    icon && (icon.querySelector('svg rect[fill="currentColor"]') ||
+      Array.from(icon.querySelectorAll('svg circle[stroke-dasharray]')).some(circle => {
+        const offset = circle.getAttribute('stroke-dashoffset');
+        return !(offset !== null && Number.parseFloat(offset) === 0 &&
+          circle.closest('svg') && circle.closest('svg').querySelector('path'));
+      }))
+  );
   const waveNode = scope.querySelector('.audio-control-box.audio-control-wave');
 
 
@@ -3210,13 +3380,15 @@ return (function (root, idx, selectors) {
   const uploaded = audios.length - blob;
   return {
     text: text,
-    score: match ? parseInt(match[1], 10) : null,
+    score: match ? parseFloat(match[1]) : null,
     stop: stop,
     wave: waveNode ? waveNode.className : '',
     recorded: (blob + uploaded) > 0,
     htmlLen: (scope.innerHTML || '').length,
     blob: blob,
-    uploaded: uploaded
+    uploaded: uploaded,
+    replay: (scope.querySelector('.audio-replay audio') &&
+      (scope.querySelector('.audio-replay audio').getAttribute('src') || '')) || ''
   };
 })(arguments[0], arguments[1], arguments[2]);
 """
@@ -3596,10 +3768,51 @@ class RecordStrategy(QuestionParserStrategy):
                 return True
         except Exception:
             pass
-        return bool(find_record_buttons(driver, container))
+        if find_record_buttons(driver, container):
+            return True
+        try:
+            return bool(container.find_elements(
+                By.CSS_SELECTOR, '.p-oral-personal-state-flow-wrapper .button-start'))
+        except Exception:
+            return False
 
     def parse(self, container, driver, question_number: int, directions: str = "") -> Optional[Question]:
         buttons = find_record_buttons(driver, container)
+        timed_start = False
+        try:
+            personal_state = container.find_elements(By.CSS_SELECTOR, '.p-oral-personal-state')
+            if not personal_state and (container.get_attribute('class') or '').find('p-oral-personal-state') >= 0:
+                personal_state = [container]
+            timed_start = bool(personal_state and container.find_elements(
+                By.CSS_SELECTOR, '.p-oral-personal-state-flow-wrapper .button-start'))
+        except Exception:
+            personal_state = []
+        if not buttons and timed_start:
+            prompt = ''
+            for selector in ('.oral-personal-state-sentence-container .component-htmlview',
+                             '.oral-personal-state-oral-container .component-htmlview',
+                             '.oral-personal-state-sentence-container',
+                             '.oral-personal-state-oral-container'):
+                try:
+                    nodes = container.find_elements(By.CSS_SELECTOR, selector)
+                except Exception:
+                    nodes = []
+                prompt = next(((node.text or '').strip() for node in nodes if (node.text or '').strip()), '')
+                if prompt:
+                    break
+            if not prompt:
+                return None
+            directions = directions or self._page_directions(driver)
+            limit = recording_limit_for_element(driver, container, directions)
+            item = {'index': 0, 'url': '', 'name': '', 'duration': 0.0,
+                    'lines': [], 'element': None, 'text': '', 'prompt': prompt,
+                    'timed_start': True}
+            return Question(
+                number=question_number, text=prompt[:1200],
+                q_type=QuestionType.RECORD, element=container,
+                directions=directions, record_items=[item],
+                speaking_intent='answer', recording_limit_seconds=limit,
+            )
         if not buttons:
             return None
 
@@ -3645,6 +3858,23 @@ class RecordStrategy(QuestionParserStrategy):
 
         text = self._question_text(container, items, directions)
 
+        item = items[0]
+        personal_prompt = False
+        try:
+            personal_prompt = bool(container.find_elements(
+                By.CSS_SELECTOR,
+                '.oral-personal-state-sentence-container, .oral-personal-state-oral-container'))
+        except Exception:
+            pass
+        intent = 'answer' if personal_prompt else infer_speaking_intent(directions)
+        if intent is None:
+            if any(entry.get('vocab') or entry.get('role_play') for entry in items):
+                intent = 'read'
+            elif any((entry.get('url') or '').strip() or (entry.get('text') or '').strip()
+                     for entry in items):
+                intent = 'read'
+            else:
+                intent = 'unknown'
         return Question(
             number=question_number,
             text=text,
@@ -3652,7 +3882,22 @@ class RecordStrategy(QuestionParserStrategy):
             element=container,
             directions=directions,
             record_items=items,
+            speaking_intent=intent,
+            recording_limit_seconds=recording_limit_for_element(driver, container, directions),
         )
+
+    @staticmethod
+    def _page_directions(driver) -> str:
+        if driver is None:
+            return ''
+        try:
+            return driver.execute_script("""
+                return [...document.querySelectorAll('.layout-direction-container, .direction-content')]
+                    .map(el => (el.innerText || el.textContent || '').trim())
+                    .filter(Boolean).join('\\n');
+            """) or ''
+        except Exception:
+            return ''
 
     @staticmethod
     def _decode_audio_name(raw: str) -> str:
@@ -5474,26 +5719,43 @@ class PromptBuilder:
         return lines
 
     def build_speaking_script(self, q: Question, directions: str = "",
-                              target_seconds: float = 90.0) -> str:
-        target_seconds = float(target_seconds or 90.0)
-        words_low = max(60, int(target_seconds * 2.1))
-        words_high = max(words_low + 20, int(target_seconds * 2.6))
+                              target_seconds: float = 90.0,
+                              classify: bool = False,
+                              previous_score: Optional[float] = None) -> str:
+        target_seconds = max(1.0, float(target_seconds or 90.0))
+        words_low = max(12, int(target_seconds * 2.1))
+        words_high = max(words_low + 10, int(target_seconds * 2.6))
 
-        lines = [
-            "【口语录音题】页面上只有一个计时录音按钮，没有参考答案，需要你自己说一段英文。",
-            f"【题目要求】{(q.text or '').strip()[:900]}",
-        ]
+        if classify:
+            lines = [
+                "【口语意图判断】根据题目要求和页面指示，判断学生应朗读/跟读题目材料，还是用英文自主回答。页面有样音本身不能证明需要跟读。",
+                f"【题目要求】{(q.text or '').strip()[:900]}",
+            ]
+        else:
+            lines = [
+                "【口语录音题】请按题目要求准备一段可直接朗读的英文内容。",
+                f"【题目要求】{(q.text or '').strip()[:900]}",
+            ]
         if directions and directions.strip() and directions.strip() not in (q.text or ''):
             lines.append(f"【题目指示】{directions.strip()[:400]}")
         if self.vocab_store and len(self.vocab_store):
             lines.append("【本单元 Vocabulary（尽量自然地用上这些表达，不要硬塞）】")
             lines.extend(self.vocab_store.prompt_lines(24))
-        lines.extend([
-            "【输出要求】",
-            "1. 只输出可以直接朗读的英文正文；不要标题、不要 markdown、不要括号说明、不要中文。",
-            f"2. 长度约 {words_low}-{words_high} 词，句子短、口语化，适合朗读。",
-            "3. 紧扣题目要求组织内容，并结合相关材料给出具体回答。",
-        ])
+        if classify:
+            lines.extend([
+                "【输出要求】",
+                '只输出严格 JSON。朗读或跟读时输出 {"mode":"read"}。自主回答时输出 {"mode":"answer","script":"英文回答正文"}。无法判断时不要猜，输出 {"mode":"unknown"}。',
+                f"自主回答稿控制在约 {words_low}-{words_high} 词，且不能复述题干。",
+            ])
+        else:
+            lines.extend([
+                "【输出要求】",
+                "1. 只输出可以直接朗读的英文正文；不要标题、不要 markdown、不要括号说明、不要中文。",
+                f"2. 长度约 {words_low}-{words_high} 词，句子短、口语化，适合朗读。",
+                "3. 紧扣题目要求组织内容，并给出具体理由或例子；不要复述题干。",
+            ])
+        if previous_score is not None:
+            lines.append(f"上次录音得 {previous_score:g} 分。请依据题目要求检查是否误读题干，并改进回答。")
         return "\n".join(lines)
 
     def _build_unknown(self, q: Question) -> List[str]:
@@ -5622,6 +5884,8 @@ class AnswerExecutor:
         self.driver = driver
         self.tts = tts
         self.stop_requested = stop_requested if stop_requested is not None else threading.Event()
+        self.speech_review_callback = None
+        self.record_score_threshold = getattr(self, 'RECORD_MIN_SCORE', 60)
 
     def execute(self, question: Question, answer: str) -> bool:
         executors = {
@@ -6101,6 +6365,9 @@ class AnswerExecutor:
             return False
 
         texts = self._record_speech_texts(q, answer)
+        if items[0].get('timed_start'):
+            print("\t限时自主口语：等待页面开始录音后注入回答")
+            return self._record_one_item(q, 0, texts)
         if not any((item.get('url') or '').strip() for item in items):
             print("\t录音题没有原声，用 TTS 朗读页面原文")
 
@@ -6464,13 +6731,23 @@ class AnswerExecutor:
         if not state:
             return False
         if state.get('score') is not None:
+            if not baseline:
+                return True
+            if state.get('score') != baseline.get('score'):
+                return True
+            if state.get('replay') and state.get('replay') != baseline.get('replay'):
+                return True
+            if baseline.get('score') is None and state.get('score') is not None:
+                return True
+        if baseline and state.get('replay') != baseline.get('replay'):
             return True
         if state.get('recorded'):
-            return True
+            if not baseline:
+                return True
         if baseline:
             return (state.get('blob') or 0) > (baseline.get('blob') or 0) or \
                    (state.get('uploaded') or 0) > (baseline.get('uploaded') or 0)
-        return False
+        return bool(state.get('recorded'))
 
     def _row_done(self, q: Question, idx: int) -> bool:
         return self._row_recorded(self._row_state(q, idx) or {})
@@ -6490,6 +6767,9 @@ class AnswerExecutor:
         count = len(q.record_items or [])
         if count <= 0:
             return []
+        if q.speaking_intent == 'answer':
+            text = (answer or '').strip()
+            return self._split_speech(text, count) if text and count > 1 else [text] * count
         text = (answer or '').strip() or self._record_reading_text(q)
         texts = self._split_speech(text, count) if text and count > 1 else [text] * count
         return [(item.get('text') or '').strip() or texts[idx]
@@ -6530,26 +6810,41 @@ class AnswerExecutor:
         if idx >= len(items):
             return False
         item = items[idx]
-        url = (item.get('url') or '').strip()
+        original_url = (item.get('url') or '').strip()
+        url = '' if q.speaking_intent == 'answer' else original_url
         video_cue = item.get('video_cue')
-        max_dur = 0.0
-        if url:
-            data = self._download_record_audio(url)
-            if not data:
-                print(f"\t第 {idx + 1} 条: 参考音频下载失败")
-                return False
+        if q.speaking_intent == 'answer':
+            text = (texts[idx] if texts and idx < len(texts) else '').strip()
         else:
-            text = texts[idx] if texts and idx < len(texts) else ''
-            data = self._speech_audio(text, idx)
-            if not data:
-                return False
-            max_dur = self.RECORD_MAX_SECONDS
-
-        payload = base64.b64encode(data).decode()
+            text = ((texts[idx] if texts and idx < len(texts) else '')
+                    or (item.get('text') or '').strip())
+        if q.speaking_intent == 'answer' and not text:
+            print(f"\t第 {idx + 1} 条: 自主回答稿为空，不朗读题干")
+            return False
+        if q.speaking_intent == 'read' and not (url or text.strip()):
+            print(f"\t第 {idx + 1} 条: AI 判定为跟读，但没有样音或可朗读原文")
+            return False
         baseline = self._row_state(q, idx) or {}
         last_state = None
-        pads = (self.RECORD_LEAD_PAD, self.RECORD_RETRY_PAD) if url else (self.RECORD_LEAD_PAD,)
-        for pad in pads:
+        attempts = 1 if item.get('timed_start') else 2
+        for attempt in range(attempts):
+            pad = self.RECORD_LEAD_PAD if attempt == 0 else self.RECORD_RETRY_PAD
+            baseline = self._row_state(q, idx) or {}
+            source_url = '' if q.speaking_intent == 'answer' else url
+            if source_url:
+                data = self._download_record_audio(source_url)
+                if not data:
+                    print(f"\t第 {idx + 1} 条: 参考音频下载失败")
+                    return False
+                max_dur = 0.0
+            else:
+                data = self._speech_audio(text, idx)
+                if not data:
+                    return False
+                limit = q.recording_limit_seconds
+                max_dur = (max(1.0, min(self.RECORD_MAX_SECONDS, float(limit) - pad - 1.0))
+                           if limit and q.speaking_intent == 'answer' else self.RECORD_MAX_SECONDS)
+            payload = base64.b64encode(data).decode()
             args = (payload, pad, max_dur)
             if video_cue:
                 args += (video_cue,)
@@ -6558,6 +6853,46 @@ class AnswerExecutor:
                 print(f"\t第 {idx + 1} 条: 音频注入失败 {state}")
                 return False
             clip = float(state.get("dur") or 0) or (float(item.get('duration') or 0) + pad)
+
+            if item.get('timed_start'):
+                try:
+                    start_button = q.element.find_element(
+                        By.CSS_SELECTOR, '.p-oral-personal-state-flow-wrapper .button-start')
+                except Exception:
+                    print("\t找不到限时口语 start 按钮")
+                    return False
+                if not (self._row_state(q, idx) or {}).get('stop'):
+                    if not WebDriverHelper.safe_click(self.driver, start_button):
+                        print("\t点击限时口语 start 按钮失败")
+                        return False
+                limit = float(q.recording_limit_seconds or 90.0)
+                deadline = time.monotonic() + max(30.0, min(120.0, limit + 15.0))
+                while time.monotonic() < deadline and not self.stop_requested.is_set():
+                    current = self._row_state(q, idx) or {}
+                    if current.get('stop'):
+                        break
+                    if self.stop_requested.wait(0.25):
+                        return False
+                else:
+                    print("\t等待限时口语进入录音状态超时")
+                    return False
+                print(f"\t页面已开始录音，等待回答音频播放完毕（{clip:.1f}s）")
+                if self.stop_requested.wait(clip + 0.5):
+                    return False
+                current = self._row_state(q, idx) or {}
+                if current.get('stop'):
+                    stop_button = self._record_button(q, idx)
+                    if stop_button is None or not WebDriverHelper.safe_click(self.driver, stop_button):
+                        print("\t限时口语停止录音失败")
+                        return False
+                timeout = max(30.0, min(120.0, clip * 1.2))
+                last_state = self._wait_record_finish(q, idx, timeout=timeout, baseline=baseline)
+                if last_state and self._row_recorded(last_state, baseline):
+                    score = last_state.get('score')
+                    print(f"\t限时口语完成{f'，得分 {score}' if score is not None else '，录音已上传'}")
+                    setattr(q, '_record_scores', {**getattr(q, '_record_scores', {}), idx: score})
+                    return True
+                return False
 
             button = self._record_button(q, idx)
             if button is None:
@@ -6569,7 +6904,11 @@ class AnswerExecutor:
             if not WebDriverHelper.safe_click(self.driver, button):
                 print(f"\t第 {idx + 1} 条: 点击录音失败")
                 return False
-            time.sleep(clip + 1.0)
+            stop_event = getattr(self, 'stop_requested', None)
+            if stop_event is not None and stop_event.wait(clip + 1.0):
+                return False
+            if stop_event is None:
+                time.sleep(clip + 1.0)
             stop_button = self._record_button(q, idx)
             if stop_button is None or not WebDriverHelper.safe_click(
                     self.driver, stop_button):
@@ -6581,18 +6920,53 @@ class AnswerExecutor:
             if score is None:
                 if last_state and self._row_recorded(last_state, baseline):
                     print(f"\t第 {idx + 1} 条: 已录制（{clip:.1f}s，未返回分数）")
+                    setattr(q, '_record_scores', {**getattr(q, '_record_scores', {}), idx: None})
                     return True
                 print(f"\t第 {idx + 1} 条: 未拿到录制结果（可能录音未被识别）")
             else:
                 print(f"\t第 {idx + 1} 条: 得分 {score}")
-                if int(score) >= self.RECORD_MIN_SCORE:
+                setattr(q, '_record_scores', {**getattr(q, '_record_scores', {}), idx: score})
+                try:
+                    threshold = float(getattr(self, 'record_score_threshold', self.RECORD_MIN_SCORE))
+                except (TypeError, ValueError):
+                    threshold = float(self.RECORD_MIN_SCORE)
+                if float(score) >= threshold:
                     return True
+                if attempt == 0 and q.speaking_intent == 'answer':
+                    callback = getattr(self, 'speech_review_callback', None)
+                    if callable(callback):
+                        try:
+                            decision = callback(q, item, float(score))
+                        except Exception as exc:
+                            logger.debug(f"低分口语稿复核失败: {str(exc)[:80]}")
+                            decision = None
+                        if decision and decision.get('mode') == 'answer' and decision.get('script'):
+                            text = str(decision['script']).strip()
+                            url = ''
+                            print(f"\t第 {idx + 1} 条: 低分后已重新生成自主回答稿")
+                        elif decision and decision.get('mode') == 'read':
+                            q.speaking_intent = 'read'
+                            text = (item.get('text') or item.get('prompt') or q.text or '').strip()
+                            url = original_url
+                            print(f"\t第 {idx + 1} 条: 低分复核后改为跟读/朗读")
+                        else:
+                            print(f"\t第 {idx + 1} 条: 低分后未能生成可用回答稿，保留未完成")
+                            return False
             time.sleep(0.6)
             if last_state is None:
                 break
-        return bool(last_state) and self._row_recorded(last_state, baseline)
+        if not last_state or not self._row_recorded(last_state, baseline):
+            return False
+        score = last_state.get('score')
+        if score is None:
+            return True
+        try:
+            threshold = float(getattr(self, 'record_score_threshold', self.RECORD_MIN_SCORE))
+        except (TypeError, ValueError):
+            threshold = float(self.RECORD_MIN_SCORE)
+        return float(score) >= threshold
 
-    def _wait_record_score(self, q: Question, idx: int, timeout: float = 20.0) -> Optional[int]:
+    def _wait_record_score(self, q: Question, idx: int, timeout: float = 20.0) -> Optional[float]:
         state = self._wait_record_finish(q, idx, timeout=timeout)
         return state.get('score') if state else None
 
@@ -6600,11 +6974,18 @@ class AnswerExecutor:
                             baseline: Optional[dict] = None) -> Optional[dict]:
         deadline = time.time() + timeout
         extra_stops = 0
+        saw_score_clear = (baseline or {}).get('score') is None
         while time.time() < deadline:
             state = self._row_state(q, idx)
-            if state and (state.get('score') is not None
-                          or self._row_recorded(state, baseline)):
-                return state
+            if state:
+                if state.get('score') is None:
+                    saw_score_clear = True
+                new_score = state.get('score') is not None and (
+                    saw_score_clear
+                    or state.get('score') != (baseline or {}).get('score')
+                    or state.get('replay') != (baseline or {}).get('replay'))
+                if new_score or self._row_recorded(state, baseline):
+                    return state
             if state and state.get('stop') and extra_stops < 2:
                 extra_stops += 1
                 try:
@@ -6628,18 +7009,24 @@ class AnswerExecutor:
         try:
             WebDriverWait(self.driver, 10).until(
                 lambda d: any(e.is_displayed() for e in q.element.find_elements(
-                    By.CSS_SELECTOR, '.role-reply .record-seat')))
+                    By.CSS_SELECTOR, '.role-reply .record-seat, .role-play-quiz .record-seat, .record-seat')))
             info = self.driver.execute_script("""
-                const row = arguments[0].querySelector('.role-reply .list-item-review');
+                const row = arguments[0].querySelector('.role-reply .list-item-review') ||
+                    arguments[0].querySelector('.role-play-quiz .list-item-review');
                 if (!row) return null;
                 let fiber = row[Object.keys(row).find(k => k.startsWith('__reactFiber'))];
                 while (fiber && !(fiber.memoizedProps || {}).question) fiber = fiber.return;
                 const question = fiber && fiber.memoizedProps.question;
-                const selected = arguments[0].querySelector('.role-reply .score:not(.hide)');
+                const selected = arguments[0].querySelector(
+                    '.role-reply .score:not(.hide), .role-play-quiz .score:not(.hide)');
                 const role = selected && selected.closest('.list-item-review').querySelector('.role');
                 if (!question || !role) return null;
                 const children = question.children || [];
-                return {lines: children.filter(x => x.role && x.role.name === role.textContent.trim())
+                const roleName = value => typeof value === 'string'
+                    ? value.trim()
+                    : String(value && (value.name || value.label || value.title) || '').trim();
+                const selectedRole = (role.textContent || '').replace(/\s+/g, ' ').trim();
+                return {lines: children.filter(x => roleName(x.role) === selectedRole)
                     .map(x => ({url: (x.contents || []).find(c => c.type === 1 && c.path)?.path || ''})),
                     seconds: children.reduce((s, x) => s + ((x.config || {}).recordTime || 0) / 1000, 0)};
             """, q.element)
@@ -6676,17 +7063,34 @@ class AnswerExecutor:
                 return False
             started = False
             try:
-                seat = q.element.find_element(By.CSS_SELECTOR, '.role-reply .record-seat')
-                if not WebDriverHelper.safe_click(self.driver, seat):
+                seats = q.element.find_elements(
+                    By.CSS_SELECTOR, '.role-reply .record-seat, .role-play-quiz .record-seat, .record-seat')
+                seat = next((candidate for candidate in seats if candidate.is_displayed()), None)
+                if seat is None:
+                    return False
+                record_icon = []
+                for selector in (':scope > svg', 'svg'):
+                    try:
+                        record_icon = seat.find_elements(By.CSS_SELECTOR, selector)
+                    except Exception:
+                        record_icon = []
+                    if record_icon:
+                        break
+                clicked = False
+                if record_icon:
+                    clicked = WebDriverHelper.safe_click(self.driver, record_icon[0])
+                if not clicked:
+                    clicked = WebDriverHelper.safe_click(self.driver, seat)
+                if not clicked:
                     return False
                 started = True
                 deadline = time.time() + max(90, min(600, info.get('seconds', 0) * 2 + 60))
                 while time.time() < deadline and not self.stop_requested.is_set():
                     state = self.driver.execute_script("""
                         const root = arguments[0], api = window.__ucRec;
-                        const rows = [...root.querySelectorAll('.role-play-quiz .list-item-review')];
-                        const scores = [...root.querySelectorAll('.role-play-quiz .score:not(.hide)')];
-                        const audio = root.querySelector('.role-reply audio');
+                        const rows = [...root.querySelectorAll('.role-reply .list-item-review, .role-play-quiz .list-item-review')];
+                        const scores = [...root.querySelectorAll('.role-reply .score:not(.hide), .role-play-quiz .score:not(.hide)')];
+                        const audio = root.querySelector('.role-reply audio') || root.querySelector('.role-play-quiz audio');
                         return {left: api.rolePlayQueue.length,
                             scores: scores.map(x => x.textContent.trim()),
                             finished: rows.length && rows[rows.length - 1].classList.contains('active') &&
@@ -8508,6 +8912,7 @@ class PublishQuestionParser:
         except Exception:
             g_key = ''
         nodes = self._question_nodes(group)
+        direction = self.group_direction(group)
         for node in nodes:
             buttons = node.find_elements(
                 By.CSS_SELECTOR,
@@ -8529,10 +8934,23 @@ class PublishQuestionParser:
                 qid = (node.get_attribute('data-question-id') or '').strip()
             except Exception:
                 qid = ''
+            intent = infer_speaking_intent(direction)
+            if group_type == 'oral_personal_state_group' and intent is None:
+                intent = 'answer'
+            elif group_type == 'vocabulary_group' and intent is None:
+                intent = 'read'
+            elif group_type == 'oral_sentence_scoop_group':
+                intent = None
+            elif intent is None:
+                intent = 'read' if url or text else 'unknown'
             questions.append(Question(
                 number=start_number + len(questions), text=text,
                 q_type=QuestionType.RECORD, element=node, group=group,
                 question_id=qid, group_key=g_key,
+                directions=direction,
+                speaking_intent=intent,
+                recording_limit_seconds=recording_limit_for_element(
+                    self.driver, node, direction),
                 record_items=[{'url': url or '', 'element': buttons[0],
                                'text': '' if group_type in (
                                    'oral_sentence_scoop_group', 'oral_personal_state_group'
@@ -8894,7 +9312,11 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     def _answer_record(self, q: Question, answer: str = "") -> bool:
         item = q.record_items[0]
+        if q.speaking_intent is None and item.get('group_type') == 'oral_personal_state_group':
+            q.speaking_intent = 'answer'
         url = (item.get('url') or '').strip()
+        if q.speaking_intent == 'answer':
+            url = ''
         sample = item.get('sample')
         if url and sample and not self.play_material(sample):
             fresh_node = self._resolve_record_element(q, force=True)
@@ -8919,7 +9341,14 @@ class PublishAnswerExecutor(AnswerExecutor):
         if url:
             data = self._download_record_audio(url)
         else:
-            text = (item.get('text') or '').strip() or answer or self._record_reading_text(q)
+            if q.speaking_intent == 'read':
+                text = (item.get('text') or '').strip()
+            else:
+                text = (answer or '').strip() if q.speaking_intent == 'answer' else ''
+                text = text or (item.get('text') or '').strip() or answer or self._record_reading_text(q)
+            if q.speaking_intent == 'read' and not text:
+                print("\t跟读题缺少样音和原文，不合成题干录音")
+                return False
             data = self._speech_audio(text, 0)
         if not data or self.stop_requested.is_set():
             return False
@@ -8943,9 +9372,14 @@ class PublishAnswerExecutor(AnswerExecutor):
                     if attempt > 0:
                         raise
             prep = max(0.0, min(float(prep), 30.0))
+            max_record_seconds = self.RECORD_MAX_SECONDS
+            if q.speaking_intent == 'answer' and q.recording_limit_seconds:
+                max_record_seconds = max(
+                    1.0, min(self.RECORD_MAX_SECONDS,
+                             float(q.recording_limit_seconds) - prep - self.RECORD_LEAD_PAD - 1.0))
             state = self.driver.execute_async_script(
                 RECORD_MIC_JS, base64.b64encode(data).decode(),
-                prep + self.RECORD_LEAD_PAD, self.RECORD_MAX_SECONDS)
+                prep + self.RECORD_LEAD_PAD, max_record_seconds)
             if not state or not state.get('ok') or not state.get('dur'):
                 print("\t录音注入初始化失败")
                 return False
@@ -9804,6 +10238,7 @@ class PublishAnswerExecutor(AnswerExecutor):
 
     def submit(self, group=None, timeout: float = 20.0, resolver=None) -> bool:
         self.last_rejection = ''
+        self.last_rate_limit_code = None
         if group is None:
             return False
         button = self.find_submit_button(group)
@@ -9813,6 +10248,7 @@ class PublishAnswerExecutor(AnswerExecutor):
         if self.button_is_submitted(button):
             return True
         print("\t点击「提交」...")
+        _install_submit_network_hook(self.driver)
         if not WebDriverHelper.safe_click(self.driver, button):
             print("\t点击提交按钮失败")
             return False
@@ -9822,6 +10258,12 @@ class PublishAnswerExecutor(AnswerExecutor):
         deadline = time.time() + timeout
         current = group
         while time.time() < deadline:
+            rate_limit = _submit_rate_limit_code(self.driver)
+            if rate_limit:
+                self.last_rate_limit_code = rate_limit
+                self.last_rejection = f'平台限制提交频率（{rate_limit}）'
+                print(f"\t平台限制提交频率（{rate_limit}），暂停批量任务")
+                return False
             if resolver is not None:
                 try:
                     PublishFrameContext(self.driver).enter()
@@ -9915,14 +10357,28 @@ class DiscussionBoardHandler(ContentHandler):
         self.driver = driver
         self.ai_client = ai_client
         self.stop_requested = stop_requested or threading.Event()
+        self._publish_attempts: Dict[str, Dict[str, Any]] = {}
 
     def can_handle(self, question: Question) -> bool:
         return question.q_type == QuestionType.DISCUSSION_BOARD
 
     def handle(self, question: Question) -> bool:
-        textarea = self._find_textarea()
+        textarea = self._find_textarea(timeout=10.0)
         if not textarea:
             print("     讨论板未找到输入框")
+            return False
+
+        scope = self._board_scope(textarea)
+        route = str(getattr(self.driver, 'current_url', '') or '')
+        board_key = self._board_key(scope, route)
+        previous = self._publish_attempts.get(board_key)
+        if previous is not None:
+            previous['confirmed'] = bool(previous.get('confirmed')) or self._posted_successfully(
+                scope, previous.get('count_before'), textarea)
+            if previous['confirmed']:
+                print("     讨论板本页已确认发布，跳过重复发帖")
+                return True
+            print("     讨论板上次发布尚未确认，保留未完成并避免重复发帖")
             return False
 
         topic = self._topic_text()
@@ -9933,7 +10389,7 @@ class DiscussionBoardHandler(ContentHandler):
             print("     讨论板内容生成失败")
             return False
 
-        before_count = self._comment_count()
+        before_count = self._comment_count(scope)
 
         try:
             textarea.click()
@@ -9965,10 +10421,26 @@ class DiscussionBoardHandler(ContentHandler):
         if self.stop_requested.wait(0.6):
             return False
 
-        submit = self._find_submit()
+        submit = self._find_submit(scope)
         if not submit:
             print("     讨论板未找到发布按钮")
             return False
+        enabled_deadline = time.monotonic() + 2.0
+        while not self._button_enabled(submit) and time.monotonic() < enabled_deadline:
+            if self.stop_requested.wait(0.1):
+                return False
+            submit = self._find_submit(scope)
+            if not submit:
+                return False
+        if not self._button_enabled(submit):
+            print("     讨论板发布按钮仍未启用，保留未完成")
+            return False
+        if (route != str(getattr(self.driver, 'current_url', '') or '')
+                or not self._is_connected(textarea)):
+            print("     讨论板页面已变化，取消发帖")
+            return False
+        attempt = {'route': route, 'count_before': before_count, 'confirmed': False}
+        self._publish_attempts[board_key] = attempt
         clicked = WebDriverHelper.safe_click(self.driver, submit)
         if not clicked:
             try:
@@ -9983,26 +10455,63 @@ class DiscussionBoardHandler(ContentHandler):
             except Exception:
                 clicked = False
         if not clicked:
+            self._publish_attempts.pop(board_key, None)
             return False
 
-        self.stop_requested.wait(2.5)
-        if self._posted_successfully(before_count=before_count, textarea=textarea):
+        confirm_deadline = time.monotonic() + 10.0
+        while time.monotonic() < confirm_deadline and not self.stop_requested.is_set():
+            if (route != str(getattr(self.driver, 'current_url', '') or '')
+                    or not self._is_connected(textarea)):
+                break
+            if self._posted_successfully(scope, before_count, textarea):
+                attempt['confirmed'] = True
+                break
+            self.stop_requested.wait(0.2)
+        if attempt['confirmed']:
             print("     讨论板已发布")
             return True
         print("     讨论板发布后未检测到评论，可能被限流或需要人机验证")
         return False
 
-    def _comment_count(self) -> Optional[int]:
+    def _board_scope(self, textarea):
         try:
-            text = self.driver.execute_script("return (document.body && document.body.innerText) || '';") or ''
-            match = re.search(r'全部评论[（(]\s*(\d+)\s*[）)]', text)
+            return self.driver.execute_script("""
+                const area = arguments[0];
+                return area.closest('.discussion-course-page-sdk, .discussion-view') ||
+                    area.closest('.layout-container, .layoutBody-container') || document.body;
+            """, textarea)
+        except Exception:
+            return None
+
+    def _board_key(self, scope, route: str) -> str:
+        try:
+            key = self.driver.execute_script("""
+                const root = arguments[0];
+                const title = root && root.querySelector('.discussion-title, .ds-discussion-title');
+                const id = root && root.querySelector('[id^="uai-bbs-"]');
+                return (id && id.id || '') + '\\u0000' +
+                    (title && (title.innerText || title.textContent) || '').trim().slice(0, 120);
+            """, scope) or ''
+        except Exception:
+            key = ''
+        return route + '\\u0000' + str(key)
+
+    def _comment_count(self, scope=None) -> Optional[int]:
+        try:
+            text = self.driver.execute_script("""
+                const root = arguments[0] || document;
+                const counter = root.querySelector('.discussion-cloud-recordList-title');
+                return (counter && (counter.innerText || counter.textContent)) ||
+                    (root.innerText || root.textContent) || '';
+            """, scope) or ''
+            match = re.search(r'全部评论\s*[（(]\s*(\d+)\s*条?\s*[）)]', text)
             return int(match.group(1)) if match else None
         except Exception:
             return None
 
-    def _posted_successfully(self, before_count: Optional[int] = None, textarea=None) -> bool:
+    def _posted_successfully(self, scope=None, before_count: Optional[int] = None, textarea=None) -> bool:
         try:
-            after_count = self._comment_count()
+            after_count = self._comment_count(scope)
             if before_count is not None and after_count is not None:
                 if after_count > before_count:
                     return True
@@ -10013,40 +10522,64 @@ class DiscussionBoardHandler(ContentHandler):
                         return True
                 except Exception:
                     pass
-            return bool(self.driver.execute_script("""
-                const area = document.querySelector('.ds-discussion-bottom textarea, textarea[placeholder*="评论"]');
-                if (area && (area.value || '').trim().length === 0) return true;
-                return false;
-            """))
+            return False
         except Exception:
             return False
 
-    def _find_textarea(self):
+    def _find_textarea(self, scope=None, timeout: float = 0.0):
+        deadline = time.monotonic() + max(0.0, timeout)
         for selector in ('.ds-discussion-bottom textarea',
                          'textarea[placeholder*="评论"]',
                          '.ds-discussion-reply textarea'):
-            try:
-                for area in self.driver.find_elements(By.CSS_SELECTOR, selector):
-                    if area.is_displayed():
-                        return area
-            except Exception:
-                continue
+            while True:
+                try:
+                    for area in (scope or self.driver).find_elements(By.CSS_SELECTOR, selector):
+                        if area.is_displayed() and self._is_connected(area):
+                            return area
+                except Exception:
+                    pass
+                if time.monotonic() >= deadline or self.stop_requested.wait(0.2):
+                    break
         return None
 
-    def _find_submit(self):
+    def _find_submit(self, scope=None):
         for selector in ('button.submit-btn',
                          '.btns-submit button',
                          '.ds-discussion-bottom-btns button',
                          '.ds-discussion-bottom button',
-                         'button.ant-btn-default'):
+                         'button.ant-btn-default', 'button, a.btn'):
             try:
-                for btn in self.driver.find_elements(By.CSS_SELECTOR, selector):
+                for btn in (scope or self.driver).find_elements(By.CSS_SELECTOR, selector):
                     text = re.sub(r'\s+', '', btn.text or '')
-                    if btn.is_displayed() and ('发布' in text or 'submit' in text.lower()):
+                    if btn.is_displayed() and any(label in text.lower() for label in
+                            ('发布', '发表', '提交', '回复', '发送', 'submit', 'post')):
                         return btn
             except Exception:
                 continue
         return None
+
+    def _button_enabled(self, button) -> bool:
+        try:
+            return bool(self.driver.execute_script("""
+                const button = arguments[0];
+                return !!button && !button.disabled && !button.hasAttribute('disabled') &&
+                    button.getAttribute('aria-disabled') !== 'true' &&
+                    !/disabled/i.test(String(button.className || ''));
+            """, button))
+        except Exception:
+            try:
+                disabled = button.get_attribute('disabled')
+                classes = (button.get_attribute('class') or '').lower()
+                return not disabled and 'disabled' not in classes
+            except Exception:
+                return False
+
+    def _is_connected(self, element) -> bool:
+        try:
+            return bool(self.driver.execute_script(
+                'return !!arguments[0] && arguments[0].isConnected;', element))
+        except Exception:
+            return False
 
     def _topic_text(self) -> str:
         parts = []
@@ -11217,12 +11750,14 @@ def _install_submit_network_hook(driver) -> None:
                     gradingPending: false,
                     submitSucceeded: false,
                     lastError: '',
+                    rateLimitCode: 0,
                     reset() {
                         this.reqCount = 0;
                         this.inFlight = 0;
                         this.gradingPending = false;
                         this.submitSucceeded = false;
                         this.lastError = '';
+                        this.rateLimitCode = 0;
                     }
                 };
                 const inspectResponse = (url, status, bodyText) => {
@@ -11231,7 +11766,43 @@ def _install_submit_network_hook(driver) -> None:
                     if (status >= 400) {
                         state.lastError = 'HTTP ' + status + ' ' + u.slice(-60);
                         state.gradingPending = false;
-                        return;
+                        if (status === 429) {
+                            state.rateLimitCode = 429;
+                            state.lastError = 'HTTP 429 提交频率受限';
+                            return;
+                        }
+                    }
+                    const isSubmit = /\\/submit(?:[/?#]|$)/i.test(u);
+                    if (isTarget(u)) {
+                        const rate = /["']?code["']?\\s*:\\s*["']?(600001|600002|429)/i.exec(txt);
+                        if (rate) {
+                            state.rateLimitCode = Number(rate[1]);
+                            state.gradingPending = false;
+                            state.submitSucceeded = false;
+                            state.lastError = `提交频率受限（${rate[1]}）`;
+                            return;
+                        }
+                    }
+                    if (isSubmit) {
+                        try {
+                            let result = JSON.parse(txt);
+                            if (typeof result === 'string') result = JSON.parse(result);
+                            const code = Number(result && result.code);
+                            if (Number.isFinite(code)) {
+                                if (code === 600001 || code === 600002 || code === 429) state.rateLimitCode = code;
+                                const ok = code === 0 || code === 200 && result.success !== false;
+                                state.gradingPending = false;
+                                state.submitSucceeded = ok;
+                                state.lastError = ok ? '' : `提交失败（${code}）：${String(result.msg || result.message || '平台拒绝提交').slice(0, 160)}`;
+                                return;
+                            }
+                            if (result && result.success === true) {
+                                state.gradingPending = false;
+                                state.submitSucceeded = true;
+                                state.lastError = '';
+                                return;
+                            }
+                        } catch (_) {}
                     }
                     if (/icorrectId/i.test(txt) || /\\\\?"GradeStatus\\\\?":\\s*0/.test(txt)) {
                         state.gradingPending = true;
@@ -11311,12 +11882,22 @@ def _read_submit_network_state(driver) -> Optional[Dict[str, Any]]:
                 inFlight: Number(m.inFlight || 0),
                 gradingPending: !!m.gradingPending,
                 submitSucceeded: !!m.submitSucceeded,
-                lastError: String(m.lastError || '')
+                lastError: String(m.lastError || ''),
+                rateLimitCode: Number(m.rateLimitCode || 0)
             };
         """)
         return res if isinstance(res, dict) else None
     except Exception:
         return None
+
+
+def _submit_rate_limit_code(driver) -> Optional[int]:
+    state = _read_submit_network_state(driver)
+    try:
+        code = int((state or {}).get('rateLimitCode') or 0)
+    except (TypeError, ValueError):
+        return None
+    return code if code in (429, 600001, 600002) else None
 
 
 def _read_submit_progress_toast(driver) -> str:
@@ -11398,6 +11979,10 @@ class AISolver:
         self.publish_parser = PublishQuestionParser(driver)
         self.publish_executor = PublishAnswerExecutor(driver, tts=self.tts_engine,
                                                       stop_requested=self.stop_requested)
+        self.executor.record_score_threshold = getattr(config, 'record_score_threshold', 70)
+        self.publish_executor.record_score_threshold = getattr(config, 'record_score_threshold', 70)
+        self.executor.speech_review_callback = self._review_speaking_for_record
+        self.publish_executor.speech_review_callback = self._review_speaking_for_record
         self.video_handler = VideoHandler(driver, self.config, self.stop_requested)
         self.content_handlers: List[ContentHandler] = [
             AudioHandler(driver, self.stop_requested),
@@ -11465,6 +12050,8 @@ class AISolver:
 
     def _tab_failure_status(self) -> str:
         outcome = getattr(self, '_last_tab_outcome', '')
+        if outcome == 'rate_limited':
+            return 'rate_limited'
         if outcome == 'needs_upload':
             return 'needs_upload'
         if outcome == 'skipped_record':
@@ -11541,7 +12128,9 @@ class AISolver:
     def process_selected_tabs(self, selected_tabs: List[Dict], chapter_name: str = "",
                               on_task_done: Optional[Callable[[Dict], None]] = None,
                               on_task_skipped: Optional[Callable[[Dict], None]] = None,
-                              on_task_unconfirmed: Optional[Callable[[Dict], None]] = None):
+                              on_task_unconfirmed: Optional[Callable[[Dict], None]] = None,
+                              on_task_open: Optional[Callable[[Dict, int, int], Optional[bool]]] = None,
+                              study_submit: bool = False):
         if not chapter_name:
             chapter_name = "selected_chapter"
 
@@ -11578,7 +12167,9 @@ class AISolver:
             task_label = tab.get('display') or tab.get('l1_title', '')
             print(f"\n  [{task_idx + 1}/{len(selected_tabs)}] {task_label}")
             try:
-                status = self._process_selected_tab(tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
+                status = self._process_selected_tab(
+                    tab, task_idx, len(selected_tabs), chapter_name, course_home_url,
+                    on_task_open=on_task_open)
             except Exception as exc:
                 if AISolver._is_window_closed_error(exc):
                     recovered = False
@@ -11643,7 +12234,8 @@ class AISolver:
                             break
                 retries = 0
                 retry_status = status
-                while score is not None and self._score_is_abnormal(score) and retries < 3:
+                while (not study_submit and score is not None
+                       and self._score_is_abnormal(score) and retries < 3):
                     retries += 1
                     hint = self._read_answer_analysis()
                     self._retry_hint = hint
@@ -11656,7 +12248,8 @@ class AISolver:
                         self._publish_processed_groups.clear()
                     try:
                         retry_status = self._process_selected_tab(
-                            tab, task_idx, len(selected_tabs), chapter_name, course_home_url)
+                            tab, task_idx, len(selected_tabs), chapter_name, course_home_url,
+                            on_task_open=on_task_open)
                     except Exception as exc:
                         logger.error(f"重做任务异常: {exc}", exc_info=True)
                         if AISolver._is_window_closed_error(exc):
@@ -11748,6 +12341,9 @@ class AISolver:
             elif status == 'skipped':
                 skipped_tasks.append(task_label)
                 print("  已跳过当前任务，继续处理剩余任务")
+            elif status == 'study_only':
+                tab['status_text'] = '学习时长已完成'
+                print("  学习时长完成，保留任务勾选并继续后续题目")
             elif status == 'needs_upload':
                 # 需用户手动上传录音/文件：独立状态，不进入未确认，也不保留本轮勾选。
                 tab['status'] = 'needs_upload'
@@ -11770,12 +12366,28 @@ class AISolver:
             elif status == 'error':
                 failed_tasks.append(task_label)
                 print("  该任务未确认完成，已保留勾选，继续处理剩余任务")
+            elif status == 'rate_limited':
+                self._last_tab_outcome = 'rate_limited'
+                tab['status'] = 'todo'
+                tab['status_text'] = '提交限流，待继续'
+                tab['skip_reason'] = 'rate_limited'
+                failed_tasks.append(task_label)
+                aborted = True
+                rate_code = getattr(self.publish_executor, 'last_rate_limit_code', None)
+                if not rate_code:
+                    rate_code = _submit_rate_limit_code(self.driver)
+                print(f"  平台触发提交限流{f'（{rate_code}）' if rate_code else ''}，已暂停批量处理；当前及后续勾选保持原样")
+                break
 
             if self.stop_requested.wait(0.5):
                 break
 
-        done_count = self._apply_leaf_completion(
-            pending_done, course_home_url, on_task_unconfirmed, failed_tasks)
+        if getattr(self, '_last_tab_outcome', '') == 'rate_limited':
+            done_count = len(pending_done)
+            print("  因平台提交限流，暂不回读目录进度，避免继续请求提交服务")
+        else:
+            done_count = self._apply_leaf_completion(
+                pending_done, course_home_url, on_task_unconfirmed, failed_tasks)
         self._release_transcriber()
 
         print(f"\n{'=' * 60}")
@@ -12304,7 +12916,8 @@ class AISolver:
 
     def _process_selected_tab(self, tab: Dict, task_idx: int, total: int,
                               chapter_name: str, course_home_url: str,
-                              _retry: bool = True) -> str:
+                              _retry: bool = True,
+                              on_task_open: Optional[Callable[[Dict, int, int], Optional[bool]]] = None) -> str:
         tab_name = tab.get('l1_title', 'unknown')
         self._current_task_section = str(tab.get('section') or tab.get('l2_title') or '')
 
@@ -12318,6 +12931,15 @@ class AISolver:
 
         if not self._ensure_active_window():
             raise NoSuchWindowException('target window already closed: 没有可用的浏览器窗口，请点击「重启浏览器」后继续')
+
+        self._last_tab_outcome = ''
+        self._last_tab_upload_notes = []
+        for executor in (getattr(self, 'executor', None), getattr(self, 'publish_executor', None)):
+            if executor is not None:
+                try:
+                    executor.last_rate_limit_code = None
+                except Exception:
+                    pass
 
         if '_element' in tab and tab['_element'] is not None:
             if task_idx > 0 or self.driver.current_url != course_home_url:
@@ -12428,11 +13050,18 @@ class AISolver:
                     if self.stop_requested.wait(1.0):
                         return 'stopped'
                     return self._process_selected_tab(tab, task_idx, total, chapter_name,
-                                                      course_home_url, _retry=False)
+                                                      course_home_url, _retry=False,
+                                                      on_task_open=on_task_open)
                 print("    任务页仍未打开，跳过")
                 return 'skipped'
             if self.stop_requested.wait(1.0):
                 return 'stopped'
+            if on_task_open is not None:
+                should_process = on_task_open(tab, task_idx, total)
+                if self._should_stop():
+                    return 'stopped'
+                if should_process is False:
+                    return 'study_only'
             success = self._process_tab_with_accumulation(tab_name, task_idx, 0)
             if self._should_stop():
                 return 'stopped'
@@ -12459,6 +13088,12 @@ class AISolver:
         if self.stop_requested.wait(1.5):
             return 'stopped'
         if l2_idx < 0:
+            if on_task_open is not None:
+                should_process = on_task_open(tab, task_idx, total)
+                if self._should_stop():
+                    return 'stopped'
+                if should_process is False:
+                    return 'study_only'
             success = self._process_tab_with_accumulation(l1_tab['title'], l1_idx, 0)
             if self._should_stop():
                 return 'stopped'
@@ -12481,6 +13116,12 @@ class AISolver:
             return 'skipped'
         if self.stop_requested.wait(1.5):
             return 'stopped'
+        if on_task_open is not None:
+            should_process = on_task_open(tab, task_idx, total)
+            if self._should_stop():
+                return 'stopped'
+            if should_process is False:
+                return 'study_only'
         combined_name = f"{l1_tab['title']}_{l2_tab['title']}"
         success = self._process_tab_with_accumulation(combined_name, l1_idx, l2_idx)
         if self._should_stop():
@@ -12990,7 +13631,9 @@ class AISolver:
             print(f"    词汇表更新 {added} 条（累计 {len(self._vocab())} 条）")
         return added
 
-    def _speaking_script_for(self, q: Question, directions: str = "") -> str:
+    def _speaking_script_for(self, q: Question, directions: str = "",
+                             previous_score: Optional[float] = None,
+                             item: Optional[Dict[str, Any]] = None) -> str:
         if self._should_stop():
             return ""
         images = q.element.find_elements(
@@ -13010,19 +13653,70 @@ class AISolver:
             if not screenshot:
                 print("    口语题图片截图为空，停止作答")
                 return ""
+        limit = q.recording_limit_seconds or recording_limit_for_element(
+            self.driver, q.element, directions or q.directions)
+        if limit:
+            q.recording_limit_seconds = limit
+        classify = q.speaking_intent == 'unknown'
+        speaking_text = ''
+        if item:
+            speaking_text = (item.get('text') or item.get('prompt') or '').strip()
+        speaking_text = speaking_text or (q.text or '').strip()
+        prompt_question = Question(
+            number=q.number, text=speaking_text, q_type=q.q_type,
+            element=q.element, directions=q.directions,
+            record_items=q.record_items)
         prompt = self.prompt_builder.build_speaking_script(
-            q, directions, target_seconds=self.executor.RECORD_MAX_SECONDS * 0.85)
+            prompt_question, directions or q.directions,
+            target_seconds=speaking_script_target_seconds(
+                limit, self.executor.RECORD_MAX_SECONDS * 0.85),
+            classify=classify, previous_score=previous_score)
+        if item:
+            context = (item.get('context') or item.get('prompt') or '').strip()
+            if context and context != q.text:
+                prompt += f"\n【本条题目上下文】{context[:800]}"
+            if classify:
+                prompt += f"\n【题目音频】{'有' if item.get('url') else '未发现'}"
         response = self.ai_client.ask(prompt, stop_requested=self.stop_requested,
                                       screenshot=screenshot, require_image=bool(images))
         if not response or self._should_stop():
             print(f"    题目 {q.number}: 没有拿到口语稿")
             return ""
-        script = self._clean_speech_script(response)
+        if classify:
+            decision = parse_speaking_decision(response, speaking_text)
+            if not decision:
+                print(f"    题目 {q.number}: AI 未能明确判定朗读或自主回答")
+                return ""
+            q.speaking_intent_was_unknown = True
+            q.speaking_intent = decision['mode']
+            if decision['mode'] == 'read':
+                print(f"    题目 {q.number}: AI 判断为跟读/朗读")
+                return ''
+            script = decision['script']
+        else:
+            script = self._clean_speech_script(response)
+            if re.sub(r'[^a-z]', '', script.lower()) == re.sub(r'[^a-z]', '', speaking_text.lower()):
+                script = ''
         if not script:
             print(f"    题目 {q.number}: 口语稿清洗后为空")
         else:
             print(f"    题目 {q.number}: 口语稿 {len(script.split())} 词")
         return script
+
+    def _review_speaking_for_record(self, q: Question, item: Dict[str, Any],
+                                    score: Optional[float]) -> Optional[Dict[str, str]]:
+        """Generate a corrected open-speaking script after a low score."""
+        if self._should_stop() or q.speaking_intent == 'read':
+            return None
+        if getattr(q, 'speaking_intent_was_unknown', False):
+            q.speaking_intent = 'unknown'
+        script = self._speaking_script_for(
+            q, q.directions, previous_score=score, item=item)
+        if q.speaking_intent == 'read':
+            return {'mode': 'read', 'script': ''}
+        if not script:
+            return None
+        return {'mode': 'answer', 'script': script}
 
     @staticmethod
     def _clean_speech_script(text: str) -> str:
@@ -13812,19 +14506,27 @@ class AISolver:
                 for q in active_records:
                     if self._should_stop():
                         return False
-                    needs_tts = q.needs_speech_script or q.q_type == QuestionType.ORAL_ALOUD
-                    if needs_tts and not self._tts().enabled:
-                        print("    录音题没有原声，TTS 已关闭，跳过该题")
-                        continue
                     script = ""
                     if q.q_type == QuestionType.RECORD and q.needs_speech_script:
                         if not self._ai_available():
                             print("    主观口语题需要 AI 写稿，但未配置 AI 接口，跳过该任务")
                             self._last_tab_outcome = 'skipped_no_ai'
                             return False
-                        script = self._speaking_script_for(q, directions)
-                        if not script:
+                        script = self._speaking_script_for(
+                            q, directions, item=(q.record_items or [{}])[0])
+                        if not script and q.speaking_intent != 'read':
                             continue
+                    needs_tts = (
+                        q.q_type == QuestionType.ORAL_ALOUD
+                        or q.q_type == QuestionType.RECORD and (
+                            q.speaking_intent == 'answer'
+                            or not any((item.get('url') or '').strip()
+                                       or (item.get('text') or '').strip()
+                                       for item in (q.record_items or [])))
+                    )
+                    if needs_tts and not self._tts().enabled:
+                        print("    录音题需要语音合成，但 TTS 已关闭，跳过该题")
+                        continue
                     if self.executor.execute(q, script):
                         record_answered += 1
                 print(f"    录音题完成 {record_answered}/{len(active_records)}")
@@ -14061,7 +14763,8 @@ class AISolver:
                 _install_submit_network_hook(self.driver)
             if total_questions and self.executor.submit():
                 if not self._wait_for_submit_complete():
-                    self._last_tab_outcome = 'error'
+                    if self._last_tab_outcome != 'rate_limited':
+                        self._last_tab_outcome = 'error'
                     return False
                 if self._should_stop():
                     return False
@@ -14107,6 +14810,7 @@ class AISolver:
             return False
 
     def _process_publish_content(self, task_name: str = '') -> bool:
+        self._last_tab_outcome = ''
         print("    检测到新版 ipublish 播放器（course-v3），启用专用适配流程")
         self._publish_diag_reset()
         self._publish_played_media_keys = set()
@@ -14162,6 +14866,10 @@ class AISolver:
         idle_reveals = 0
         while not self._should_stop():
             result = self._publish_process_next_group()
+            if result == 'rate_limited':
+                self._last_tab_outcome = 'rate_limited'
+                print("    平台提交限流，保留当前任务勾选并暂停后续题组")
+                return False
             if result == 'error':
                 return False
             if result == 'answered':
@@ -16025,6 +16733,8 @@ class AISolver:
                 return 'answered'
             if outcome == 'rejected':
                 return 'rejected'
+            if outcome == 'rate_limited':
+                return 'rate_limited'
             if outcome == 'skipped_record':
                 return 'skipped_record'
             if outcome == 'skipped_no_ai':
@@ -16113,14 +16823,44 @@ class AISolver:
                     if group_type == 'oral_sentence_scoop_group':
                         prompt = ('将题目中的中文括注翻译成英文，填入相应空位，返回完整英文句子。'
                                   '去掉题号、空号、括号和中文提示，只返回可朗读的英文：\n' + question.text)
+                        classify = False
                     else:
-                        prompt = self.prompt_builder.build_speaking_script(question, direction)
-                    answer = self.ai_client.ask(
+                        classify = question.speaking_intent == 'unknown'
+                        limit = question.recording_limit_seconds or recording_limit_for_element(
+                            self.driver, question.element, direction)
+                        if limit:
+                            question.recording_limit_seconds = limit
+                        prompt = self.prompt_builder.build_speaking_script(
+                            question, direction,
+                            target_seconds=speaking_script_target_seconds(limit, 89.0),
+                            classify=classify)
+                        if classify:
+                            item = (question.record_items or [{}])[0]
+                            prompt += f"\n【题目音频】{'有' if item.get('url') else '未发现'}"
+                    raw_answer = self.ai_client.ask(
                         prompt, stop_requested=self.stop_requested,
                         screenshot=self._question_screenshot([question]),
                         require_image=self._requires_image_context([question]))
-                    if not answer or self._should_stop():
+                    if not raw_answer or self._should_stop():
                         print("    AI 未返回口语稿")
+                        return False
+                    if classify:
+                        decision = parse_speaking_decision(raw_answer, question.text)
+                        if not decision:
+                            print("    AI 未能明确判定朗读或自主回答，保留未完成")
+                            return False
+                        question.speaking_intent = decision['mode']
+                        answer = decision['script']
+                        print(f"    AI 判断为{'跟读/朗读' if answer == '' else '自主回答'}")
+                    elif question.speaking_intent == 'answer' and group_type != 'oral_sentence_scoop_group':
+                        answer = self._clean_speech_script(raw_answer)
+                        if re.sub(r'[^a-z]', '', answer.lower()) == re.sub(
+                                r'[^a-z]', '', (question.text or '').lower()):
+                            answer = ''
+                    else:
+                        answer = raw_answer
+                    if question.speaking_intent == 'answer' and not answer:
+                        print("    AI 未返回可朗读的自主回答稿")
                         return False
                     group = self._publish_refresh_group(group, key)
                     self._publish_rebind_record_question(group, question)
@@ -16225,6 +16965,13 @@ class AISolver:
                                   or self._publish_group_at(group_index)))
             if not submitted_ok:
                 rejection = getattr(self.publish_executor, 'last_rejection', '')
+                if getattr(self.publish_executor, 'last_rate_limit_code', None) or \
+                        _submit_rate_limit_code(self.driver):
+                    code = (getattr(self.publish_executor, 'last_rate_limit_code', None)
+                            or _submit_rate_limit_code(self.driver))
+                    self._last_tab_outcome = 'rate_limited'
+                    print(f"    平台限制提交频率（{code or '600001/600002'}），停止当前任务")
+                    return 'rate_limited'
                 if rejection:
                     print(f"    平台拒绝提交（{rejection}），该组保持未提交状态并继续后面题目")
                     self._publish_processed_groups.add(key)
@@ -17577,6 +18324,11 @@ class AISolver:
                     continue
                 submit_btn = self._find_visible_submit_button()
                 if submit_btn is None:
+                    rate_limit = _submit_rate_limit_code(self.driver)
+                    if rate_limit:
+                        self._last_tab_outcome = 'rate_limited'
+                        print(f"   平台限制提交频率（{rate_limit}），暂停批量任务并保留当前勾选")
+                        return False
                     print(f"   提交按钮已消失，提交完成")
                     return True
 
@@ -17588,6 +18340,11 @@ class AISolver:
                     return True
 
                 net_state = _read_submit_network_state(self.driver)
+                rate_limit = (net_state or {}).get('rateLimitCode') if isinstance(net_state, dict) else None
+                if rate_limit in (600001, 600002, '600001', '600002'):
+                    self._last_tab_outcome = 'rate_limited'
+                    print(f"   平台限制提交频率（{rate_limit}），暂停批量任务并保留当前勾选")
+                    return False
                 toast_text = _read_submit_progress_toast(self.driver)
                 grading_active = (
                     (isinstance(net_state, dict)

@@ -340,6 +340,135 @@ ApplicationWindow {
                 }
             }
             Rectangle {
+                id: studyPanel; objectName: "studyPanel"
+                visible: !window.setupMode && window.currentPage === 0
+                Layout.fillWidth: true; Layout.bottomMargin: window.compactHeight ? 10 : 14
+                implicitHeight: studyColumn.implicitHeight + 20
+                color: Theme.surface; radius: Theme.radiusMd; border.color: Theme.line
+                property var study: window.appState.study || ({available: false, running: false})
+                ColumnLayout {
+                    id: studyColumn
+                    anchors.fill: parent; anchors.margins: 10; spacing: 8
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 10
+                        UiText { text: "学习时长"; font.pixelSize: 15; font.weight: Font.DemiBold; Layout.preferredWidth: 82 }
+                        SpinBox {
+                            id: studyMinutes; objectName: "studyMinutes"
+                            from: 1; to: 1440; value: 30; editable: true
+                            Layout.preferredWidth: 112; implicitHeight: 32
+                            Accessible.name: "学习时长分钟数"
+                            contentItem: TextInput {
+                                z: 2; text: studyMinutes.value.toString()
+                                font: studyMinutes.font; color: Theme.ink; selectionColor: Theme.accentFill
+                                selectedTextColor: Theme.accentInk; horizontalAlignment: Qt.AlignHCenter
+                                verticalAlignment: Qt.AlignVCenter; readOnly: !studyMinutes.editable
+                                validator: studyMinutes.validator; inputMethodHints: Qt.ImhFormattedNumbersOnly
+                                onTextEdited: studyMinutes.value = Number(text)
+                            }
+                            up.indicator: Rectangle {
+                                x: parent.width - width; width: 24; height: parent.height / 2
+                                color: Theme.raised; border.color: Theme.line
+                                UiText { anchors.centerIn: parent; text: "⌃"; color: Theme.secondary; font.pixelSize: 10 }
+                            }
+                            down.indicator: Rectangle {
+                                x: parent.width - width; y: parent.height / 2; width: 24; height: parent.height / 2
+                                color: Theme.raised; border.color: Theme.line
+                                UiText { anchors.centerIn: parent; text: "⌄"; color: Theme.secondary; font.pixelSize: 10 }
+                            }
+                            background: Rectangle { color: Theme.field; radius: Theme.radiusXs; border.color: Theme.line }
+                            enabled: !studyPanel.study.running && !window.busy
+                        }
+                        UiText { text: "分钟"; color: Theme.secondary; font.pixelSize: 13 }
+                        UiCheck {
+                            id: studyMuteMedia; objectName: "studyMuteMedia"; text: "自动静音"; checked: true
+                            hint: "学习时静音题目页媒体，结束时恢复原设置"
+                            enabled: !studyPanel.study.running && !window.busy
+                        }
+                        UiCheck {
+                            id: studyAutoSubmit; objectName: "studyAutoSubmit"; text: "挂满后提交"; checked: false
+                            hint: "每段时长结束后自动作答并提交，确认成功后再进入下一段"
+                            enabled: !studyPanel.study.running && !window.busy
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
+                        UiText {
+                            objectName: "studyProgressText"
+                            visible: studyPanel.study.available
+                            text: studyPanel.study.submitting
+                                ? "时长已满，正在作答提交：" + studyPanel.study.taskTitle
+                                : (studyPanel.study.paused ? "已暂停：" : "学习中：")
+                                    + studyPanel.study.taskTitle + " · " + studyPanel.study.elapsedText + " / " + studyPanel.study.totalText
+                                    + " · 本段剩 " + studyPanel.study.remainingText
+                                    + " · 第 " + Math.min(studyPanel.study.current + 1, studyPanel.study.segments) + " / " + studyPanel.study.segments + " 段"
+                            color: studyPanel.study.paused ? Theme.warning : Theme.secondary
+                            font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight
+                        }
+                        UiText {
+                            objectName: "studyResumeHint"
+                            visible: studyPanel.study.available && !studyPanel.study.running
+                            text: "上次进度 " + studyPanel.study.elapsedText + " / " + studyPanel.study.totalText
+                                + (studyPanel.study.pendingSubmit ? " · 待作答提交" : "")
+                            color: Theme.secondary; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight
+                        }
+                        UiText {
+                            objectName: "studyPlanPreview"
+                            visible: !studyPanel.study.available && summary.selected > 0
+                            text: "已选 " + summary.selected + " 题 · 总计 " + studyMinutes.value + " 分钟"
+                                + (studyAutoSubmit.checked ? " · 挂满后提交" : "")
+                            color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight
+                        }
+                        ActionButton {
+                            objectName: "startStudy"; visible: !studyPanel.study.running && !studyPanel.study.available
+                            text: "开始学习时长"
+                            iconName: "play"; primary: !studyPanel.study.available
+                            enabled: window.appState.ready && !window.busy && summary.selected > 0
+                            hint: "按课程目录顺序分配总时长，过短时抽样，过长时轮播"
+                            onClicked: workbench.startStudy(studyMinutes.value,
+                                studyAutoSubmit.checked, studyMuteMedia.checked)
+                        }
+                        ActionButton {
+                            objectName: "resumeStudy"; visible: studyPanel.study.available && !studyPanel.study.running
+                            text: "继续上次"; iconName: "play"; primary: true
+                            enabled: studyPanel.study.canResume && !window.busy
+                            hint: "从保存的当前分段继续计时或待提交任务"
+                            onClicked: workbench.resumeStudy()
+                        }
+                        ActionButton {
+                            objectName: "pauseStudy"; visible: studyPanel.study.running
+                            text: studyPanel.study.paused ? "继续计时" : "暂停计时"
+                            iconName: studyPanel.study.paused ? "play" : "stop"
+                            enabled: !studyPanel.study.submitting
+                            onClicked: workbench.pauseStudy(!studyPanel.study.paused)
+                        }
+                        ActionButton {
+                            objectName: "skipStudySegment"; visible: studyPanel.study.running
+                            text: "跳过本题"; iconName: "page"
+                            enabled: !studyPanel.study.submitting
+                            hint: "跳过当前分段，未用时长会分配给剩余分段"
+                            onClicked: workbench.skipStudySegment()
+                        }
+                        ActionButton {
+                            objectName: "stopStudy"; visible: studyPanel.study.running
+                            text: "停止"; iconName: "stop"; destructive: true
+                            onClicked: workbench.stop()
+                        }
+                        ActionButton {
+                            objectName: "clearStudyPlan"; visible: studyPanel.study.available && !studyPanel.study.running
+                            text: "清除"; iconName: "close"; quiet: true
+                            onClicked: workbench.clearStudyPlan()
+                        }
+                    }
+                    ProgressTrack {
+                        visible: studyPanel.study.available
+                        Layout.fillWidth: true; implicitHeight: 4
+                        value: studyPanel.study.elapsedMs / Math.max(1, studyPanel.study.totalMs)
+                        Accessible.name: "学习时长总进度"
+                    }
+                }
+            }
+            Rectangle {
                 objectName: "taskSurface"; visible: window.currentPage === 0
                 Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 0; Layout.minimumWidth: 0
                 color: Theme.surface; radius: Theme.radiusMd; border.color: Theme.line

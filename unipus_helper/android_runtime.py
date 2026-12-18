@@ -147,7 +147,7 @@ def _preferences(config):
 
 def _empty_snapshot(error=""):
     return {
-        "version": "3.9.19", "ready": False, "busy": False, "operation": None,
+        "version": "3.9.31", "ready": False, "busy": False, "operation": None,
         "status": "需要检查" if error else "等待初始化", "error": error,
         "excludeUngraded": False, "debug": False, "tasks": [], "logs": [],
         "account": "未连接账号", "model": "未配置", "apiConfigured": False,

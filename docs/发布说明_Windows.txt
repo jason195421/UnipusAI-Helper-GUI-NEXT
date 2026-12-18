@@ -1,7 +1,14 @@
-UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
+UnipusAI-Helper v3.9.31 — Windows 安装版 / 便携版
 ==================================================
 
-本版本在 v3.9.9（内置 FFmpeg / WinUI 3 自适应界面）基础上新增：
+本版本在 v3.9.23 基础上新增：
+  * 学习时长模式：按目录顺序为选中任务分配总时长，支持暂停/继续、跳过分段、
+    自动静音题目媒体，可选每段结束后自动作答提交；进度写入 study_session.json，
+    重启后可继续；
+  * 限时自主口语：由 AI 判断朗读/跟读还是自主回答，低分自动复核重生成回答稿；
+  * 讨论板发帖确认与平台提交限流（600001/600002）保护，避免重复发帖和持续触发限流；
+  * 新版作业混合题解析，任务行展示平台自定义状态文案。
+  * 以下为自 v3.9.9（内置 FFmpeg / WinUI 3 自适应界面）以来累计的构建能力：
   * release / debug 两种构建，由 UNIPUS_BUILD_MODE 环境变量切换；
   * release 为纯 GUI 启动，不显示终端窗口（推荐日常使用）；
   * debug 保留控制台窗口输出运行日志，便于排错（exe 名带 -Debug 后缀）；
@@ -24,11 +31,11 @@ UnipusAI-Helper v3.9.19 — Windows 安装版 / 便携版
 
 安装方式
 --------
-  1) 安装包（推荐）：双击 UnipusAI-Helper-Setup-3.9.19-win-x64-<mode>.exe，
+  1) 安装包（推荐）：双击 UnipusAI-Helper-Setup-3.9.31-win-x64-<mode>.exe，
      默认安装到 %LOCALAPPDATA%\UnipusAI-Helper（用户级，无需管理员权限；
      目录可写，config.json 与 logs/ 就放在程序目录里），并创建开始菜单与可选
      桌面快捷方式；卸载到「设置 → 应用 → 安装的应用」中操作。
-  2) 便携版：把 UnipusAI-Helper-3.9.19-win-x64-<mode>.zip 解压到任意可写目录，
+  2) 便携版：把 UnipusAI-Helper-3.9.31-win-x64-<mode>.zip 解压到任意可写目录，
      直接双击其中的 exe 即可，无需安装、无需管理员权限。
   <mode> 为 release 或 debug；两种版本使用不同的 AppId，可并存安装。
 

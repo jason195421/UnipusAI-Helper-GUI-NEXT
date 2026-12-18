@@ -17,6 +17,7 @@ config.json
 config.real.json
 config.test.json
 config-backups/
+study_session.json
 .vscode/
 # 根目录本地测试脚本与含真实样本的测试不进版本库；公开 CI 单元测试统一放在 tests/
 /test_*.py

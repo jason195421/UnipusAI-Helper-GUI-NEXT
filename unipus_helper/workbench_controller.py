@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import queue
+import random
 import re
 import subprocess
 import sys
@@ -11,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 from .course_catalog import CourseCatalogMixin
@@ -124,6 +127,12 @@ class WorkbenchController(CourseCatalogMixin):
         self._ready = False
         self._operation = None
         self._worker = None
+        self._study_plan = None
+        self._study_paused = False
+        self._study_submitting = False
+        self._study_skip_requested = threading.Event()
+        self._study_state_path = self._resolve_study_state_path()
+        self._load_study_plan()
         self._status = "正在登录"
         self._error = ""
         self._exclude_ungraded = False
@@ -136,6 +145,96 @@ class WorkbenchController(CourseCatalogMixin):
         self._update = {}
         self._log_worker = threading.Thread(target=self._collect_logs, daemon=True, name="workbench-logs")
         self._log_worker.start()
+
+    def _resolve_study_state_path(self):
+        root = self._globals.get("PROJECT_ROOT")
+        if root:
+            return Path(root) / "study_session.json"
+        return None
+
+    def _load_study_plan(self):
+        path = self._study_state_path
+        if not path:
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("segments"), list):
+                return
+            segments = []
+            for raw in payload["segments"]:
+                if not isinstance(raw, dict) or not str(raw.get("task_key") or ""):
+                    continue
+                try:
+                    target_ms = max(1, int(raw.get("target_ms", 0) or 0))
+                    elapsed_ms = max(0, min(target_ms, int(raw.get("elapsed_ms", 0) or 0)))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                segment = {"task_key": str(raw["task_key"]),
+                           "title": str(raw.get("title") or ""),
+                           "target_ms": target_ms, "elapsed_ms": elapsed_ms}
+                if raw.get("submit_state") in ("pending", "done", "failed", "skipped"):
+                    segment["submit_state"] = raw["submit_state"]
+                if raw.get("skipped"):
+                    segment["skipped"] = True
+                segments.append(segment)
+            if segments:
+                try:
+                    current_index = max(0, min(len(segments), int(payload.get("current_index", 0) or 0)))
+                    total_ms = max(1, int(payload.get("total_ms", 0) or 0))
+                except (TypeError, ValueError, OverflowError):
+                    current_index, total_ms = 0, sum(item["target_ms"] for item in segments)
+                self._study_plan = {
+                    "version": 1,
+                    "minutes": max(1, int(payload.get("minutes", max(1, total_ms // 60_000)) or 1)),
+                    "total_ms": total_ms,
+                    "auto_submit": bool(payload.get("auto_submit")),
+                    "mute_media": payload.get("mute_media", True) is not False,
+                    "current_index": current_index,
+                    "segments": segments,
+                }
+                self._study_paused = True
+        except (OSError, ValueError, TypeError, OverflowError):
+            return
+
+    def _persist_study_plan(self):
+        path = self._study_state_path
+        plan = self._study_plan
+        if not path:
+            return
+        if not plan:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as exc:
+            if self.logger:
+                self.logger.warning("Could not save study progress: %s", exc)
+
+    @staticmethod
+    def _study_task_key(task):
+        unit_key = str(task.get("_unit_id") or "")
+        if not unit_key:
+            unit_key = "index:" + str(task.get("_unit_idx", ""))
+        return json.dumps([
+            str(task.get("unit_label") or task.get("unit_name") or ""),
+            unit_key,
+            str(task.get("section") or task.get("l2_title") or ""),
+            str(task.get("l1_title") or task.get("display") or ""),
+            int(task.get("_name_occurrence", 0) or 0),
+        ], ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _study_format_time(milliseconds):
+        seconds = max(0, int((float(milliseconds or 0) + 999) // 1000))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:d}:{seconds:02d}"
 
     def _has_ai_config(self):
         config = getattr(self.bot, "config", None)
@@ -282,6 +381,7 @@ class WorkbenchController(CourseCatalogMixin):
                       "scored": t.get("is_scored"), "score": t.get("score"),
                       "score_abnormal": bool(t.get("score_abnormal")),
                       "progress": t.get("progress"), "status": t.get("status", "unknown"),
+                      "statusText": t.get("status_text", ""),
                       "uploadNotes": list(t.get("upload_notes") or []),
                       "leaves": (t.get("_leaf_summary") or {}).get("leaves") or [],
                       "leafSummary": {k: v for k, v in (t.get("_leaf_summary") or {}).items()
@@ -304,7 +404,49 @@ class WorkbenchController(CourseCatalogMixin):
                 "apiTesting": self._api_testing,
                 "apiStatus": self._api_status, "apiOk": self._api_ok, "apiFail": self._api_fail,
                 "progress": {"completed": self._completed, "total": self._total},
+                "study": self._study_snapshot(),
             })
+
+    def _study_snapshot(self):
+        plan = self._study_plan
+        if not isinstance(plan, dict):
+            return {"available": False, "running": False, "paused": False,
+                    "submitting": False, "autoSubmit": False, "muteMedia": True,
+                    "canResume": False, "pendingSubmit": False, "current": 0,
+                    "segments": 0, "elapsedMs": 0, "totalMs": 0, "remainingMs": 0,
+                    "elapsedText": "0:00", "totalText": "0:00", "remainingText": "0:00",
+                    "taskTitle": ""}
+        segments = plan.get("segments") or []
+        index = max(0, min(int(plan.get("current_index", 0) or 0), len(segments)))
+        segment = segments[index] if index < len(segments) else {}
+        elapsed = sum(int(item.get("elapsed_ms", 0) or 0) for item in segments)
+        total = int(plan.get("total_ms", 0) or 0)
+        task_by_key = {self._study_task_key(task): task for task in self._tasks}
+        task = task_by_key.get(segment.get("task_key") or "")
+        remaining = max(0, int(segment.get("target_ms", 0) or 0)
+                        - int(segment.get("elapsed_ms", 0) or 0))
+        pending_keys = [item.get("task_key") for item in segments[index:]]
+        can_resume = bool(self._ready and pending_keys and all(key in task_by_key for key in pending_keys))
+        pending_submit = bool(segment.get("submit_state") == "pending")
+        return {
+            "available": bool(segments) and index < len(segments),
+            "running": self._operation in ("study", "study_resume"),
+            "paused": bool(self._study_paused),
+            "submitting": bool(self._study_submitting),
+            "autoSubmit": bool(plan.get("auto_submit")),
+            "muteMedia": bool(plan.get("mute_media", True)),
+            "canResume": can_resume and not self._operation,
+            "pendingSubmit": pending_submit,
+            "current": index,
+            "segments": len(segments),
+            "elapsedMs": elapsed,
+            "totalMs": total,
+            "remainingMs": remaining,
+            "elapsedText": self._study_format_time(elapsed),
+            "totalText": self._study_format_time(total),
+            "remainingText": self._study_format_time(remaining),
+            "taskTitle": str((task or {}).get("l1_title") or segment.get("title") or ""),
+        }
 
     def set_selection(self, ids, selected):
         with self._lock:
@@ -343,21 +485,32 @@ class WorkbenchController(CourseCatalogMixin):
         return {"ok": True}
 
     def start_action(self, action):
-        if action not in ("scan", "scan_unit", "run", "quick"):
+        if action not in ("scan", "scan_unit", "run", "quick", "study", "study_resume"):
             return {"ok": False, "error": "无法识别此操作。"}
         with self._lock:
             if self._closed.is_set() or not self._ready or self._operation:
                 return {"ok": False, "error": "请等待登录或当前操作完成。"}
             if action == "run" and not self._selected:
                 return {"ok": False, "error": "请先选择至少一项任务。"}
-            self._operation = action
+            if action.startswith("study") and (not self._study_plan or not self._study_plan.get("segments")):
+                return {"ok": False, "error": "请先设置学习时长并选择任务。"}
+            if action == "study_resume" and int(self._study_plan.get("current_index", 0) or 0) >= len(
+                    self._study_plan.get("segments", [])):
+                return {"ok": False, "error": "学习时长计划已经完成，请清除后创建新计划。"}
+            self._operation = "study" if action.startswith("study") else action
             self._error = ""
             self._completed = 0
-            self._total = len(self._selected) if action == "run" else 0
+            self._total = len(self._selected) if action == "run" else (
+                len(self._study_plan.get("segments", [])) if action.startswith("study") else 0)
             self._stop_requested.clear()
+            if action.startswith("study"):
+                self._study_skip_requested.clear()
+                self._study_paused = False
+                self._study_submitting = False
             if self.solver:
                 self.solver.clear_stop()
-            self._status = "正在扫描" if action.startswith("scan") else "正在处理"
+            self._status = "正在扫描" if action.startswith("scan") else (
+                "正在学习" if action.startswith("study") else "正在处理")
             self._worker = threading.Thread(target=self._run_operation, args=(action,),
                                             daemon=True, name="course-operation")
             self._worker.start()
@@ -380,6 +533,8 @@ class WorkbenchController(CourseCatalogMixin):
                     self._add_log(f"扫描完成，共发现 {len(tasks)} 项任务。", "success")
                 else:
                     self._add_log("扫描已停止。", "warning")
+            elif action.startswith("study"):
+                self._run_study_plan()
             else:
                 if action == "run":
                     with self._lock:
@@ -394,6 +549,14 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 stopped = self._stop_requested.is_set() or (self.solver is not None and self.solver._should_stop())
                 self._status = "已停止" if stopped else "就绪"
+                if action.startswith("study"):
+                    self._study_paused = bool(stopped and self._study_plan)
+                    if not stopped and self._study_plan and int(
+                            self._study_plan.get("current_index", 0) or 0) >= len(
+                                self._study_plan.get("segments", [])):
+                        self._study_plan = None
+                    self._study_submitting = False
+                    self._persist_study_plan()
         except Exception as exc:
             if self._closed.is_set():
                 return
@@ -401,11 +564,502 @@ class WorkbenchController(CourseCatalogMixin):
             with self._lock:
                 self._status = "需要检查"
                 self._error = self._redact(exc)[:250]
+                if action.startswith("study") and self._study_plan:
+                    self._study_paused = True
+                    self._study_submitting = False
+                    self._persist_study_plan()
             if self.logger:
                 self.logger.error("Workbench operation failed", exc_info=True)
         finally:
             with self._lock:
                 self._operation = None
+
+    def create_study_plan(self, minutes, auto_submit=False, mute_media=True):
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "请输入有效的学习时长。"}
+        if not 1 <= minutes <= 24 * 60:
+            return {"ok": False, "error": "学习时长需在 1–1440 分钟之间。"}
+        with self._lock:
+            if self._closed.is_set() or not self._ready or self._operation:
+                return {"ok": False, "error": "请等待登录或当前操作完成。"}
+            if self._study_plan and int(self._study_plan.get("current_index", 0) or 0) < len(
+                    self._study_plan.get("segments", [])):
+                return {"ok": False, "error": "已有学习时长进度，请先继续上次或清除进度。"}
+            chosen = [task for task in self._tasks if task["id"] in self._selected]
+            if not chosen:
+                return {"ok": False, "error": "请先选择至少一项任务。"}
+            total_ms = minutes * 60_000
+            minimum = 45_000
+            maximum = 12 * 60_000
+            unique = []
+            for task in chosen:
+                key = self._study_task_key(task)
+                if key not in unique:
+                    unique.append(key)
+            if len(unique) > 1 and total_ms >= minimum and total_ms // len(unique) < minimum:
+                count = max(1, min(len(unique), total_ms // minimum))
+                chosen_keys = [unique[min(len(unique) - 1, (i * len(unique)) // count)]
+                               for i in range(count)]
+            elif len(unique) > 1 and total_ms < minimum:
+                chosen_keys = [unique[0]]
+            else:
+                chosen_keys = list(unique)
+            rounds = 1
+            if chosen_keys and total_ms / len(chosen_keys) > maximum:
+                rounds = min((total_ms + len(chosen_keys) * maximum - 1)
+                             // (len(chosen_keys) * maximum), max(1, 200 // len(chosen_keys)))
+            order = chosen_keys * max(1, rounds)
+            if len(order) > 200:
+                order = order[:200]
+            weights = [max(0.2, 1 + random.uniform(-0.18, 0.18)) for _ in order]
+            weight_sum = sum(weights) or 1
+            targets = [max(1, round(total_ms * weight / weight_sum)) for weight in weights]
+            targets[-1] = max(1, targets[-1] + total_ms - sum(targets))
+            drift = total_ms - sum(targets)
+            if drift and len(targets) > 1:
+                targets[0] = max(1, targets[0] + drift)
+            self._study_plan = {
+                "version": 1, "minutes": minutes, "total_ms": total_ms,
+                "auto_submit": bool(auto_submit), "mute_media": bool(mute_media),
+                "current_index": 0,
+                "segments": [{"task_key": key, "title": next(
+                    (task.get("l1_title") or task.get("display", "") for task in chosen
+                     if self._study_task_key(task) == key), ""),
+                    "target_ms": int(target), "elapsed_ms": 0}
+                    for key, target in zip(order, targets)],
+            }
+            self._study_paused = True
+            self._persist_study_plan()
+        return self.start_action("study")
+
+    def resume_study(self):
+        with self._lock:
+            if not self._study_plan or not self._study_plan.get("segments"):
+                return {"ok": False, "error": "没有可以继续的学习时长进度。"}
+        return self.start_action("study_resume")
+
+    def pause_study(self, paused):
+        with self._lock:
+            if self._operation != "study" or not self._study_plan:
+                return {"ok": False, "error": "当前没有正在运行的学习时长。"}
+            if paused and self._study_submitting:
+                return {"ok": False, "error": "正在作答提交，暂时不能暂停计时。"}
+            self._study_paused = bool(paused)
+            self._persist_study_plan()
+        self._add_log("学习时长已暂停。" if paused else "学习时长已继续。",
+                      "warning" if paused else "info")
+        return {"ok": True}
+
+    def skip_study_segment(self):
+        with self._lock:
+            if self._operation != "study" or not self._study_plan:
+                return {"ok": False, "error": "当前没有正在运行的学习时长。"}
+            if self._study_submitting:
+                return {"ok": False, "error": "正在作答提交，暂时不能跳过。"}
+            self._study_skip_requested.set()
+        return {"ok": True}
+
+    def clear_study_plan(self):
+        with self._lock:
+            if self._operation in ("study", "study_resume"):
+                return {"ok": False, "error": "请先停止当前学习时长，再清除进度。"}
+            if not self._study_plan:
+                return {"ok": True}
+            self._study_plan = None
+            self._study_paused = False
+            self._study_submitting = False
+            self._persist_study_plan()
+        self._add_log("已清除学习时长进度。", "info")
+        return {"ok": True}
+
+    def _wait_study_page_ready(self, timeout=45.0):
+        driver = self.driver or getattr(self.solver, "driver", None)
+        if driver is None:
+            raise RuntimeError("学习时长需要课程浏览器已连接。")
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        probe = """
+            const visible = el => !!el && !!el.getClientRects().length &&
+                getComputedStyle(el).visibility !== 'hidden';
+            if (!document.body || document.readyState === 'loading') return false;
+            if (document.querySelector('[class*="unitTabScrollContainer"]')) return false;
+            const selectors = [
+                '.layoutBody-container', '.question-common-abs-question-container',
+                '.question-abs-question', '.question-common-course-page',
+                '.oral-study-sentence', '.p-oral-personal-state',
+                '[class*="question-container"]', '[class*="playerContent"]',
+                'video', 'audio'
+            ];
+            return selectors.some(selector => [...document.querySelectorAll(selector)].some(visible)) ||
+                (document.body.innerText || '').trim().length > 80;
+        """
+        while time.monotonic() < deadline:
+            if self._stop_requested.is_set():
+                return False
+            if self._study_skip_requested.is_set():
+                return False
+            try:
+                if driver.execute_script(probe):
+                    return True
+            except Exception:
+                pass
+            if self._stop_requested.wait(0.25):
+                return False
+        raise RuntimeError("题目页面未就绪，学习时长已暂停并保留进度。")
+
+    def _set_study_media_muted(self, muted):
+        driver = self.driver or getattr(self.solver, "driver", None)
+        if driver is None:
+            return False
+        script = r"""
+            const enable = !!arguments[0];
+            const visited = new Set();
+            const applyDocument = doc => {
+                if (!doc || visited.has(doc)) return;
+                visited.add(doc);
+                const win = doc.defaultView;
+                if (!win) return;
+                let state = win.__unipusStudyMediaMute;
+                if (enable) {
+                    if (!state) {
+                        const touched = new Set();
+                        const silence = node => {
+                            if (!node || !node.matches || !node.matches('audio,video')) return;
+                            if (!touched.has(node)) {
+                                touched.add(node);
+                                node.__unipusStudyAudioState = {muted: node.muted, volume: node.volume};
+                            }
+                            node.muted = true;
+                        };
+                        const observer = new MutationObserver(records => {
+                            for (const record of records) for (const node of record.addedNodes) {
+                                if (node.nodeType !== 1) continue;
+                                silence(node);
+                                node.querySelectorAll?.('audio,video').forEach(silence);
+                            }
+                        });
+                        observer.observe(doc.documentElement || doc, {childList: true, subtree: true});
+                        state = {observer, touched};
+                        win.__unipusStudyMediaMute = state;
+                    }
+                    doc.querySelectorAll('audio,video').forEach(node => {
+                        if (!state.touched.has(node)) {
+                            state.touched.add(node);
+                            node.__unipusStudyAudioState = {muted: node.muted, volume: node.volume};
+                        }
+                        node.muted = true;
+                    });
+                } else if (state) {
+                    state.observer.disconnect();
+                    for (const node of state.touched) {
+                        try {
+                            const previous = node.__unipusStudyAudioState;
+                            if (previous) {
+                                node.muted = previous.muted;
+                                node.volume = previous.volume;
+                                delete node.__unipusStudyAudioState;
+                            }
+                        } catch (_) {}
+                    }
+                    delete win.__unipusStudyMediaMute;
+                }
+                for (const frame of doc.querySelectorAll('iframe')) {
+                    try { if (frame.contentDocument) applyDocument(frame.contentDocument); } catch (_) {}
+                }
+            };
+            applyDocument(document);
+            return true;
+        """
+        try:
+            return bool(driver.execute_script(script, bool(muted)))
+        except Exception:
+            return False
+
+    def _study_resume_media(self, mute_media=True):
+        driver = self.driver or getattr(self.solver, "driver", None)
+        if driver is None:
+            return
+        try:
+            driver.execute_script(r"""
+                const mute = !!arguments[0], visited = new Set();
+                const resumeFirst = doc => {
+                    if (!doc || visited.has(doc)) return;
+                    visited.add(doc);
+                    for (const media of doc.querySelectorAll('video, audio')) {
+                        const isAudio = media.tagName === 'AUDIO';
+                        const playableAudio = isAudio && Boolean(
+                            media.currentSrc || media.src || media.querySelector('source[src]'));
+                        if (!playableAudio && !media.getClientRects().length) continue;
+                        if (mute) media.muted = true;
+                        if (media.paused) {
+                            try { const result = media.play(); if (result?.catch) result.catch(() => {}); }
+                            catch (_) {}
+                        }
+                        break;
+                    }
+                    for (const frame of doc.querySelectorAll('iframe')) {
+                        try { if (frame.contentDocument) resumeFirst(frame.contentDocument); } catch (_) {}
+                    }
+                };
+                resumeFirst(document);
+            """, bool(mute_media))
+        except Exception:
+            pass
+
+    def _study_keep_alive(self):
+        driver = self.driver or getattr(self.solver, "driver", None)
+        if driver is None:
+            return
+        try:
+            driver.execute_script("""
+                const x = Math.max(1, Math.min(innerWidth - 2, innerWidth / 2));
+                const y = Math.max(1, Math.min(innerHeight - 2, innerHeight / 2));
+                const target = document.elementFromPoint(x, y) || document;
+                target.dispatchEvent(new MouseEvent('mousemove', {
+                    bubbles: true, clientX: x, clientY: y, view: window
+                }));
+                const before = window.scrollY;
+                if (document.documentElement.scrollHeight > innerHeight + 2) {
+                    window.scrollBy(0, 1);
+                    window.scrollTo(0, before);
+                }
+            """)
+        except Exception:
+            pass
+
+    def _redistribute_study_time(self, segment_index, segment):
+        plan = self._study_plan
+        if not plan:
+            return 0
+        segments = plan.get("segments") or []
+        elapsed = max(0, min(int(segment.get("target_ms", 0) or 0),
+                             int(segment.get("elapsed_ms", 0) or 0)))
+        unspent = max(0, int(segment.get("target_ms", 0) or 0) - elapsed)
+        segment["skipped"] = True
+        segment["target_ms"] = elapsed
+        remaining = segments[segment_index + 1:]
+        if remaining and unspent:
+            weights = [max(1, int(item.get("target_ms", 0) or 0)
+                           - int(item.get("elapsed_ms", 0) or 0)) for item in remaining]
+            weight_sum = sum(weights) or len(remaining)
+            assigned = 0
+            for item, weight in zip(remaining[:-1], weights[:-1]):
+                addition = round(unspent * weight / weight_sum)
+                item["target_ms"] = int(item.get("target_ms", 0) or 0) + addition
+                assigned += addition
+            last = remaining[-1]
+            last["target_ms"] = int(last.get("target_ms", 0) or 0) + unspent - assigned
+        elif unspent:
+            plan["total_ms"] = max(1, int(plan.get("total_ms", 0) or 0) - unspent)
+        plan["current_index"] = min(segment_index + 1, len(segments))
+        self._completed = plan["current_index"]
+        self._study_submitting = False
+        self._persist_study_plan()
+        return unspent
+
+    def _run_study_plan(self):
+        with self._lock:
+            plan = self._study_plan
+            if not plan:
+                raise RuntimeError("学习时长进度已丢失。")
+            segments = plan["segments"]
+            index = max(0, int(plan.get("current_index", 0) or 0))
+            if index >= len(segments):
+                return
+            by_key = {self._study_task_key(task): task for task in self._tasks}
+            missing = [item.get("title") or item.get("task_key", "")
+                       for item in segments[index:] if item.get("task_key") not in by_key]
+            if missing:
+                self._study_paused = True
+                self._persist_study_plan()
+                raise RuntimeError("学习时长进度中的课程任务未找到，请重新扫描课程目录后继续。")
+            self._total = len(segments)
+            self._completed = index
+            self._persist_study_plan()
+        if not self.solver:
+            raise RuntimeError("学习时长需要课程浏览器已连接。")
+
+        keep_alive_at = time.monotonic() + random.uniform(45.0, 90.0)
+        for segment_index in range(index, len(segments)):
+            if self._stop_requested.is_set():
+                break
+            with self._lock:
+                plan = self._study_plan
+                if not plan or segment_index >= len(plan["segments"]):
+                    return
+                segment = plan["segments"][segment_index]
+                task = by_key.get(segment.get("task_key"))
+                if task is None:
+                    self._study_paused = True
+                    raise RuntimeError("学习时长进度中的课程任务未找到，请重新扫描课程目录后继续。")
+                auto_submit = bool(plan.get("auto_submit"))
+
+            opened = False
+            timer_completed = False
+            skipped_by_user = False
+            task_submitted = False
+            task_skipped = False
+            task_unconfirmed = False
+
+            def segment_opened(_task, _position, _total):
+                nonlocal opened, timer_completed, skipped_by_user, keep_alive_at
+                if not self._wait_study_page_ready():
+                    if self._stop_requested.is_set():
+                        return False
+                    if self._study_skip_requested.is_set():
+                        self._study_skip_requested.clear()
+                        skipped_by_user = True
+                        with self._lock:
+                            self._redistribute_study_time(segment_index, segment)
+                        self._add_log("已跳过当前学习时长分段，剩余时长已重新分配。", "warning")
+                        return False
+                    raise RuntimeError("题目页面未就绪，学习时长已暂停并保留进度。")
+                opened = True
+                if plan.get("mute_media", True):
+                    self._set_study_media_muted(True)
+                self._study_resume_media(plan.get("mute_media", True))
+                with self._lock:
+                    if self._study_plan is None:
+                        return False
+                    self._study_plan["current_index"] = segment_index
+                    target_ms = max(1, int(segment.get("target_ms", 0) or 0))
+                    elapsed_ms = min(target_ms, max(0, int(segment.get("elapsed_ms", 0) or 0)))
+                    pending_submit = auto_submit and segment.get("submit_state") == "pending"
+                    self._status = "学习中" + (" · 正在提交" if pending_submit else "")
+                    self._study_submitting = pending_submit
+                    self._persist_study_plan()
+                if pending_submit:
+                    timer_completed = True
+                    self._add_log("恢复挂满后的待提交任务，跳过重复计时。", "info")
+                    return True
+                last = time.monotonic()
+                last_persist = last
+                while not self._stop_requested.is_set():
+                    if self._study_skip_requested.is_set():
+                        self._study_skip_requested.clear()
+                        skipped_by_user = True
+                        with self._lock:
+                            remaining_ms = self._redistribute_study_time(segment_index, segment)
+                        self._add_log(
+                            "已跳过当前学习时长分段，剩余 "
+                            + self._study_format_time(remaining_ms) + " 已重新分配。", "warning")
+                        return False
+                    with self._lock:
+                        paused = self._study_paused
+                    if paused:
+                        last = time.monotonic()
+                        if self._stop_requested.wait(0.25):
+                            break
+                        continue
+                    if elapsed_ms >= target_ms:
+                        break
+                    now = time.monotonic()
+                    delta_ms = max(0, int((now - last) * 1000))
+                    if delta_ms > 30_000:
+                        self._add_log("检测到页面或系统暂停，已跳过挂起时段。", "warning")
+                        delta_ms = 0
+                    elapsed_ms = min(target_ms, elapsed_ms + delta_ms)
+                    last = now
+                    if now >= keep_alive_at:
+                        self._study_keep_alive()
+                        keep_alive_at = now + random.uniform(45.0, 90.0)
+                    with self._lock:
+                        segment["elapsed_ms"] = elapsed_ms
+                        self._study_plan["current_index"] = segment_index
+                        self._status = ("学习中 " + self._study_format_time(elapsed_ms) + " / "
+                                        + self._study_format_time(target_ms))
+                        if now - last_persist >= 5 or elapsed_ms >= target_ms:
+                            self._persist_study_plan()
+                            last_persist = now
+                    if self._stop_requested.wait(0.25):
+                        break
+                if self._stop_requested.is_set():
+                    with self._lock:
+                        self._study_paused = True
+                        segment["elapsed_ms"] = elapsed_ms
+                        self._persist_study_plan()
+                    return False
+                with self._lock:
+                    segment["elapsed_ms"] = target_ms
+                    if auto_submit:
+                        segment["submit_state"] = "pending"
+                    else:
+                        self._study_plan["current_index"] = segment_index + 1
+                        self._completed = segment_index + 1
+                    self._study_submitting = auto_submit
+                    self._status = "学习时长完成" + (" · 正在作答提交" if auto_submit else "")
+                    self._persist_study_plan()
+                timer_completed = True
+                self._add_log("已达到本段学习时长" + ("，开始作答并提交。" if auto_submit else "。"))
+                return auto_submit
+
+            def on_task_done(completed_task):
+                nonlocal task_submitted
+                task_submitted = True
+                self._task_done(completed_task)
+
+            def on_task_skipped(skipped_task):
+                nonlocal task_skipped
+                task_skipped = True
+                self._task_skipped(skipped_task)
+
+            def on_task_unconfirmed(unconfirmed_task):
+                nonlocal task_unconfirmed
+                task_unconfirmed = True
+                self._task_unconfirmed(unconfirmed_task)
+
+            try:
+                self.solver.process_selected_tabs(
+                    [task], on_task_done=on_task_done, on_task_skipped=on_task_skipped,
+                    on_task_unconfirmed=on_task_unconfirmed, on_task_open=segment_opened,
+                    study_submit=auto_submit)
+            finally:
+                if plan.get("mute_media", True):
+                    self._set_study_media_muted(False)
+            if self._stop_requested.is_set():
+                with self._lock:
+                    self._study_paused = bool(self._study_plan)
+                    self._study_submitting = False
+                    self._persist_study_plan()
+                return
+            if skipped_by_user:
+                continue
+            if not opened or not timer_completed:
+                raise RuntimeError("题目未能进入学习时长阶段，已暂停并保留进度。")
+            if not auto_submit:
+                continue
+            if task_skipped:
+                with self._lock:
+                    segment["submit_state"] = "skipped"
+                    self._study_plan["current_index"] = segment_index + 1
+                    self._completed = segment_index + 1
+                    self._study_submitting = False
+                    self._persist_study_plan()
+                continue
+            if task_unconfirmed:
+                with self._lock:
+                    segment["submit_state"] = "pending"
+                    self._study_paused = True
+                    self._study_submitting = False
+                    self._persist_study_plan()
+                raise RuntimeError("平台尚未确认本题提交完成，学习时长已暂停，可继续上次进度。")
+            if not task_submitted:
+                rate_code = getattr(self.solver, "_last_tab_outcome", "") == "rate_limited"
+                with self._lock:
+                    segment["submit_state"] = "pending"
+                    self._study_paused = True
+                    self._study_submitting = False
+                    self._persist_study_plan()
+                if rate_code:
+                    raise RuntimeError("平台限制提交频率，学习时长已暂停并保留当前任务，请稍后继续。")
+                raise RuntimeError("本题作答或提交未确认，学习时长已暂停并保留当前任务。")
+            with self._lock:
+                segment["submit_state"] = "done"
+                self._study_plan["current_index"] = segment_index + 1
+                self._completed = segment_index + 1
+                self._study_submitting = False
+                self._persist_study_plan()
 
     def _task_done(self, task):
         with self._lock:
