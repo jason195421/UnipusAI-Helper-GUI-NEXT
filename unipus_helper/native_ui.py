@@ -658,6 +658,8 @@ class NativeBridge(QObject):
             minutes, auto_submit=auto_submit, mute_media=mute_media)
         self._result(result)
         return bool(result.get("ok"))
+
+    @Slot(result=bool)
     def resumeStudy(self):
         result = self.controller.resume_study()
         self._result(result)
