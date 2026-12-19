@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using LayUI.Wpf.Controls;
 using LayUI.Wpf.Enum;
 using WpfWrapPanel = System.Windows.Controls.WrapPanel;
@@ -33,7 +34,7 @@ public partial class MainWindow : Window
     private TextBlock? _noticeBlock;
     private readonly List<LayButton> _navigationButtons = new();
     private readonly List<TextBlock> _navigationIcons = new();
-    private StackPanel? _taskRows;
+    private LayDataGrid? _taskGrid;
     private LayTextBox? _search;
     private LayComboBox? _unitFilter;
     private LayComboBox? _statusFilter;
@@ -243,6 +244,60 @@ public partial class MainWindow : Window
         if (_noticeBlock != null) _noticeBlock.Text = value;
     }
 
+    private void AboutButton_Click(object sender, RoutedEventArgs e)
+    {
+        var version = Str(_state, "version", "3.9.31");
+        var content = new StackPanel { Margin = new Thickness(24, 18, 24, 20), Width = 430 };
+        var title = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 18) };
+        title.Children.Add(new Border { Width = 46, Height = 46, CornerRadius = new CornerRadius(10),
+            Background = (Brush)FindResource("LayPrimary"), Child = new TextBlock { Text = "U", Foreground = Brushes.White,
+                FontSize = 26, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center } });
+        var titleText = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
+        titleText.Children.Add(new TextBlock { Text = "UnipusAI-Helper", FontSize = 21, FontWeight = FontWeights.SemiBold });
+        titleText.Children.Add(Body("Python 桌面版 · LayUI-WPF", 13));
+        title.Children.Add(titleText);
+        content.Children.Add(title);
+        content.Children.Add(AboutRow("版本", version));
+        content.Children.Add(AboutRow("界面", "使用了 LayUI-WPF 框架，提供现代化的 Windows 界面"));
+        content.Children.Add(AboutRow("功能", "U校园AI版刷课工具"));
+        content.Children.Add(AboutRow("项目地址", "https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT"));
+        content.Children.Add(new TextBlock { Text = "本项目是开源的，欢迎贡献代码和提出建议。",
+            Foreground = (Brush)FindResource("TextSecondary"), TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 16, 0, 18) });
+        var close = ActionButton("关闭", () => { if (Window.GetWindow(content) is LayWindow dialog) dialog.Close(); });
+        close.HorizontalAlignment = HorizontalAlignment.Right;
+        content.Children.Add(close);
+        var window = new LayWindow
+        {
+            Title = "关于项目",
+            Width = 500,
+            Height = 360,
+            MinWidth = 500,
+            MinHeight = 360,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            HeaderContent = "关于项目",
+            HeaderBackground = (Brush)FindResource("SidebarBackground"),
+            HeaderForeground = Brushes.White,
+            Content = content
+        };
+        window.ShowDialog();
+    }
+
+    private UIElement AboutRow(string label, string value)
+    {
+        var row = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(70) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(Body(label, 13));
+        var valueText = Body(value, 13);
+        valueText.Foreground = (Brush)FindResource("TextPrimary");
+        Grid.SetColumn(valueText, 1);
+        row.Children.Add(valueText);
+        return row;
+    }
+
     private UIElement BuildHome()
     {
         var stack = PageStack();
@@ -413,8 +468,8 @@ public partial class MainWindow : Window
         options.Children.Add(ActionButton("刷新任务", () => Run("/action", new { action = "scan" })));
         options.Children.Add(ActionButton("处理已选任务", () => Run("/action", new { action = "run" }), true));
         stack.Children.Add(options);
-        _taskRows = new StackPanel();
-        stack.Children.Add(_taskRows);
+        _taskGrid = BuildTaskGrid();
+        stack.Children.Add(Card(_taskGrid));
         AddNotice(stack);
         UpdateTaskRows();
         return stack;
@@ -433,7 +488,7 @@ public partial class MainWindow : Window
 
     private void UpdateTaskRows()
     {
-        if (_taskRows is null) return;
+        if (_taskGrid is null) return;
         var units = Arr(_state, "tasks").Select(t => Str(t, "unit")).Distinct().Order().ToList();
         var selected = _unitFilter?.SelectedItem?.ToString();
         if (_unitFilter != null && (_unitFilter.Items.Count != units.Count + 1 || _unitFilter.Items.Cast<string>().Skip(1).Where((u, i) => i >= units.Count || u != units[i]).Any()))
@@ -446,23 +501,69 @@ public partial class MainWindow : Window
             }
             finally { _updatingUnitFilter = false; }
         }
-        _taskRows.Children.Clear();
-        foreach (var task in FilteredTasks())
+        _taskGrid.ItemsSource = FilteredTasks().Select(TaskGridRow.From).ToList();
+    }
+
+    private LayDataGrid BuildTaskGrid()
+    {
+        var grid = new LayDataGrid
         {
-            var row = new DockPanel { LastChildFill = true, Margin = new Thickness(2, 7, 2, 7) };
-            var check = new LayCheckBox { IsChecked = Bool(task, "selected"), VerticalAlignment = VerticalAlignment.Center,
-                IsEnabled = !Bool(_state, "busy") && !(Bool(_state, "excludeUngraded") && task["scored"]?.ToString() == "false") };
-            var id = Str(task, "id");
-            check.Checked += (_, _) => Run("/selection", new { ids = new[] { id }, selected = true });
-            check.Unchecked += (_, _) => Run("/selection", new { ids = new[] { id }, selected = false });
-            DockPanel.SetDock(check, Dock.Left); row.Children.Add(check);
-            var details = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
-            details.Children.Add(new TextBlock { Text = Str(task, "title"), FontSize = 15, FontWeight = FontWeights.Medium });
-            details.Children.Add(Body(Str(task, "unit") + "  /  " + Str(task, "section") + "     " + Str(task, "statusText", Str(task, "status")) +
-                (task["score"] != null ? "     " + task["score"] + " 分" : "") + (Bool(task, "required") ? "     必做" : ""), 12));
-            row.Children.Add(details);
-            _taskRows.Children.Add(Card(row));
-        }
+            Style = (Style)FindResource("LayDataGridStyle"),
+            AutoGenerateColumns = false,
+            CanUserAddRows = false,
+            CanUserDeleteRows = false,
+            IsReadOnly = false,
+            NoDataTips = "暂无课程任务",
+            IsActive = true,
+            MinHeight = 180,
+            MaxHeight = 460,
+            Margin = new Thickness(0, 4, 0, 4)
+        };
+        var selection = new DataGridCheckBoxColumn
+        {
+            Header = "选择",
+            Width = 58,
+            Binding = new Binding(nameof(TaskGridRow.Selected)) { Mode = BindingMode.TwoWay },
+            IsReadOnly = false
+        };
+        grid.Columns.Add(selection);
+        grid.Columns.Add(new DataGridTextColumn { Header = "单元", Binding = new Binding(nameof(TaskGridRow.Unit)), Width = 130, IsReadOnly = true });
+        grid.Columns.Add(new DataGridTextColumn { Header = "任务名称", Binding = new Binding(nameof(TaskGridRow.Title)), Width = new DataGridLength(1, DataGridLengthUnitType.Star), IsReadOnly = true });
+        grid.Columns.Add(new DataGridTextColumn { Header = "章节", Binding = new Binding(nameof(TaskGridRow.Section)), Width = 160, IsReadOnly = true });
+        grid.Columns.Add(new DataGridTextColumn { Header = "状态", Binding = new Binding(nameof(TaskGridRow.StatusText)), Width = 100, IsReadOnly = true });
+        grid.Columns.Add(new DataGridTemplateColumn { Header = "进度", Width = 190, CellTemplate = ProgressCellTemplate() });
+        grid.CellEditEnding += (_, args) =>
+        {
+            if (args.Column != selection) return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (args.Row.Item is TaskGridRow row)
+                    Run("/selection", new { ids = new[] { row.Id }, selected = row.Selected });
+            }, DispatcherPriority.DataBind);
+        };
+        return grid;
+    }
+
+    private DataTemplate ProgressCellTemplate()
+    {
+        var panel = new FrameworkElementFactory(typeof(StackPanel));
+        panel.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+        panel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        var bar = new FrameworkElementFactory(typeof(LayProgressBar));
+        bar.SetResourceReference(FrameworkElement.StyleProperty, "LayProgressBarStyle");
+        bar.SetValue(FrameworkElement.WidthProperty, 118d);
+        bar.SetValue(FrameworkElement.HeightProperty, 8d);
+        bar.SetValue(LayProgressBar.RadiusProperty, 4d);
+        bar.SetValue(ProgressBar.MinimumProperty, 0d);
+        bar.SetValue(ProgressBar.MaximumProperty, 100d);
+        bar.SetBinding(ProgressBar.ValueProperty, new Binding(nameof(TaskGridRow.ProgressPercent)));
+        panel.AppendChild(bar);
+        var text = new FrameworkElementFactory(typeof(TextBlock));
+        text.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 0, 0));
+        text.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        text.SetBinding(TextBlock.TextProperty, new Binding(nameof(TaskGridRow.ProgressText)));
+        panel.AppendChild(text);
+        return new DataTemplate { VisualTree = panel };
     }
 
     private void SelectVisible(string mode) => Run("/selection/mode", new { mode, ids = FilteredTasks().Select(t => Str(t, "id")).ToArray() });

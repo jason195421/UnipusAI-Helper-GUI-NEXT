@@ -100,6 +100,16 @@
                     <Border Height="1" Background="#40546A" Margin="0,0,8,13" />
                     <TextBlock x:Name="Footer" Text="版本" Foreground="{DynamicResource SidebarMuted}" FontSize="12" />
                     <TextBlock Text="LayUI-WPF 桌面版" Foreground="#8293A3" FontSize="10" Margin="0,5,0,0" />
+                    <lay:LayButton x:Name="AboutButton" Type="Customize" Height="36" Margin="0,15,8,0"
+                                   HorizontalContentAlignment="Left" Padding="10,5" BorderThickness="0"
+                                   Background="{DynamicResource SidebarSecondary}"
+                                   HoverBackground="{DynamicResource LayPrimary}" Foreground="{DynamicResource SidebarForeground}"
+                                   Click="AboutButton_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xf05a;" FontFamily="{DynamicResource IconFont-FontAwesome}" FontSize="15" Width="24" />
+                            <TextBlock Text="关于项目" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </lay:LayButton>
                 </StackPanel>
                 <StackPanel x:Name="Navigation" />
             </DockPanel>
