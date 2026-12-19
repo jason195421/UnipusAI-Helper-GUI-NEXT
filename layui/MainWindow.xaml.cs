@@ -690,6 +690,37 @@ public partial class MainWindow : Window
         catch (Exception ex) { SetNotice(ex.Message); }
     }
 
+    private sealed class TaskGridRow
+    {
+        public string Id { get; init; } = "";
+        public bool Selected { get; set; }
+        public string Unit { get; init; } = "";
+        public string Title { get; init; } = "";
+        public string Section { get; init; } = "";
+        public string StatusText { get; init; } = "";
+        public double ProgressPercent { get; init; }
+        public string ProgressText { get; init; } = "0%";
+
+        public static TaskGridRow From(JsonNode task)
+        {
+            var rawProgress = task["progress"]?.ToString() ?? "0";
+            var progress = double.TryParse(rawProgress.TrimEnd('%'), out var value) ? value : 0;
+            if (progress > 0 && progress <= 1) progress *= 100;
+            progress = Math.Clamp(progress, 0, 100);
+            return new TaskGridRow
+            {
+                Id = Str(task, "id"),
+                Selected = Bool(task, "selected"),
+                Unit = Str(task, "unit"),
+                Title = Str(task, "title"),
+                Section = Str(task, "section"),
+                StatusText = Str(task, "statusText", Str(task, "status")),
+                ProgressPercent = progress,
+                ProgressText = $"{progress:0}%"
+            };
+        }
+    }
+
     private sealed record ComboOption(string Value, string Text);
     private static JsonObject Obj(JsonObject parent, string key) => parent[key] as JsonObject ?? new();
     private static JsonArray Arr(JsonObject parent, string key) => parent[key] as JsonArray ?? new();
