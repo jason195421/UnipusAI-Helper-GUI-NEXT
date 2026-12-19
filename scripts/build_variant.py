@@ -141,7 +141,7 @@ def verify_payload(mode, payload):
         if sys.platform == "win32" and not (payload / "config.json").is_file():
             problems.append("missing config.json template")
         if sys.platform == "win32" and not list(payload.rglob("UnipusAI-Helper.UI.exe")):
-            problems.append("missing bundled ModernWpf desktop UI")
+            problems.append("missing bundled LayUI-WPF desktop UI")
     # 内置 Whisper 权重必须随 payload 发布（首次语音识别零联网）。
     if not list(payload.rglob("whisper_models/base.pt")):
         problems.append("missing bundled whisper_models/base.pt")

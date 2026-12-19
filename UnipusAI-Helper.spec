@@ -64,12 +64,12 @@ def _ffmpeg_platform_id():
 
 datas = [('unipus_helper/qml', 'unipus_helper/qml')]
 if _sys.platform == 'win32':
-    _modernwpf_publish = os.path.join('modernwpf', 'publish')
-    if os.path.isdir(_modernwpf_publish):
-        datas.append((_modernwpf_publish, 'modernwpf'))
-        datas.append((os.path.join('modernwpf', 'LICENSE.txt'), 'modernwpf'))
+    _layui_publish = os.path.join('layui', 'publish')
+    if os.path.isdir(_layui_publish):
+        datas.append((_layui_publish, 'layui'))
+        datas.append((os.path.join('layui', 'LICENSE.txt'), 'layui'))
     else:
-        print('[spec] ERROR: Windows ModernWpf payload missing; run dotnet publish first')
+        print('[spec] ERROR: Windows LayUI-WPF payload missing; run dotnet publish first')
 datas += collect_data_files('whisper')
 datas += collect_data_files('selenium')
 

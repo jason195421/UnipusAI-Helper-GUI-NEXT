@@ -101,6 +101,9 @@ def normalize_config(data):
     if not isinstance(data, dict):
         data = {}
     out = dict(DEFAULT_CONFIG)
+    # Keep fields written by a newer UI or optional integrations when an older
+    # editor updates only the settings it knows about.
+    out.update({key: value for key, value in data.items() if key not in DEFAULT_CONFIG})
     for key in STRING_FIELDS:
         out[key] = _as_text(data.get(key, DEFAULT_CONFIG[key]))
     out["token_full"] = _clean_token(data.get("token_full", ""))

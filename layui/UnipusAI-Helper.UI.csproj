@@ -15,6 +15,6 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="ModernWpfUI" Version="1.0.0-rc.1" />
+    <PackageReference Include="LayUI.Wpf" Version="1.1.2.1" />
   </ItemGroup>
 </Project>

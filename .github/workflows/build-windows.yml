@@ -28,8 +28,8 @@ jobs:
         id: read
         run: python -c "from unipus_helper.version import APP_VERSION; print('app_version=' + APP_VERSION)" >> "$GITHUB_OUTPUT"
 
-  publish-modernwpf:
-    name: Publish ModernWpf desktop UI
+  publish-layui:
+    name: Publish LayUI-WPF desktop UI
     runs-on: windows-2022
     needs: version
     steps:
@@ -41,17 +41,17 @@ jobs:
         with:
           dotnet-version: 10.0.x
           cache: true
-          cache-dependency-path: modernwpf/UnipusAI-Helper.UI.csproj
+          cache-dependency-path: layui/UnipusAI-Helper.UI.csproj
 
-      - name: Publish ModernWpf desktop UI
+      - name: Publish LayUI-WPF desktop UI
         shell: pwsh
-        run: dotnet publish modernwpf/UnipusAI-Helper.UI.csproj --configuration Release --output modernwpf/publish -p:Version=${{ needs.version.outputs.app_version }}
+        run: dotnet publish layui/UnipusAI-Helper.UI.csproj --configuration Release --output layui/publish -p:Version=${{ needs.version.outputs.app_version }}
 
-      - name: Upload ModernWpf payload
+      - name: Upload LayUI-WPF payload
         uses: actions/upload-artifact@v4
         with:
-          name: modernwpf-ui-${{ needs.version.outputs.app_version }}
-          path: modernwpf/publish/
+          name: layui-ui-${{ needs.version.outputs.app_version }}
+          path: layui/publish/
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -59,7 +59,7 @@ jobs:
   build-payload:
     name: Build Windows payload (${{ matrix.mode }})
     runs-on: windows-2022
-    needs: [version, publish-modernwpf]
+    needs: [version, publish-layui]
     strategy:
       fail-fast: false
       matrix:
@@ -78,16 +78,16 @@ jobs:
             requirements.txt
             .github/workflows/build-windows.yml
 
-      - name: Download ModernWpf payload
+      - name: Download LayUI-WPF payload
         uses: actions/download-artifact@v4
         with:
-          name: modernwpf-ui-${{ needs.version.outputs.app_version }}
-          path: modernwpf/publish
+          name: layui-ui-${{ needs.version.outputs.app_version }}
+          path: layui/publish
 
-      - name: Verify ModernWpf payload
+      - name: Verify LayUI-WPF payload
         shell: pwsh
         run: |
-          if (-not (Test-Path modernwpf/publish/UnipusAI-Helper.UI.exe)) { throw 'ModernWpf payload missing' }
+          if (-not (Test-Path layui/publish/UnipusAI-Helper.UI.exe)) { throw 'LayUI-WPF payload missing' }
 
       - name: Cache UPX
         uses: actions/cache@v4

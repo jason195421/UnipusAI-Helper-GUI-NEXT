@@ -1,4 +1,4 @@
-"""Local authenticated bridge and launcher for the Windows ModernWPF client."""
+"""Local authenticated bridge and launcher for the Windows LayUI-WPF client."""
 from __future__ import annotations
 
 import json
@@ -74,13 +74,15 @@ class _Handler(BaseHTTPRequestHandler):
             controller = self.server.controller
             path = self.path
             if path == "/settings":
-                if not str(body.get("username") or "").strip() or not str(body.get("password") or "").strip():
+                current = load_config()
+                current.update(body)
+                if not str(current.get("username") or "").strip() or not str(current.get("password") or "").strip():
                     raise ValueError("请填写 U 校园用户名和密码")
-                ai_fields = (body.get("api_key"), body.get("base_url"), body.get("model"))
+                ai_fields = (current.get("api_key"), current.get("base_url"), current.get("model"))
                 if any(str(value or "").strip() for value in ai_fields) and not all(
                         str(value or "").strip() for value in ai_fields):
                     raise ValueError("如需启用 AI，请补全 API Key、API 地址和模型名称，或全部留空")
-                save_config(body)
+                save_config(current)
                 result = {"ok": True, "message": "设置已保存，重新启动后生效"}
             elif controller is None:
                 raise ValueError("当前只允许编辑设置")
@@ -127,19 +129,18 @@ class _Handler(BaseHTTPRequestHandler):
 def _published_client():
     root = Path(getattr(sys, "_MEIPASS", PACKAGE_ROOT.parent))
     app_name = "UnipusAI-Helper.UI.exe"
-    for candidate in (root / "modernwpf" / app_name,
-                      PACKAGE_ROOT.parent / "modernwpf" / app_name,
-                      PACKAGE_ROOT.parent / "modernwpf" / "bin" / "Release" / "net10.0-windows7.0" / "win-x64" / app_name,
-                      PACKAGE_ROOT.parent / "modernwpf" / "bin" / "Release" / "net10.0-windows7.0" / app_name,
-                      PACKAGE_ROOT.parent / "modernwpf" / "bin" / "Release" / "net8.0-windows" / app_name):
+    for candidate in (root / "layui" / app_name,
+                      PACKAGE_ROOT.parent / "layui" / app_name,
+                      PACKAGE_ROOT.parent / "layui" / "bin" / "Release" / "net10.0-windows7.0" / "win-x64" / app_name,
+                      PACKAGE_ROOT.parent / "layui" / "bin" / "Release" / "net10.0-windows7.0" / app_name):
         if candidate.is_file():
             return [str(candidate)]
-    project = PACKAGE_ROOT.parent / "modernwpf" / "UnipusAI-Helper.UI.csproj"
+    project = PACKAGE_ROOT.parent / "layui" / "UnipusAI-Helper.UI.csproj"
     local_dotnet = PACKAGE_ROOT.parent / ".tools" / "dotnet" / "dotnet.exe"
     dotnet = os.environ.get("DOTNET_HOST_PATH") or (str(local_dotnet) if local_dotnet.is_file() else "dotnet")
     if project.is_file() and not getattr(sys, "frozen", False):
         return [dotnet, "run", "--project", str(project), "--no-launch-profile"]
-    raise FileNotFoundError("ModernWpf 界面文件缺失，请重新安装或重新构建 Windows 版本。")
+    raise FileNotFoundError("LayUI-WPF 界面文件缺失，请重新安装或重新构建 Windows 版本。")
 
 
 def launch(controller=None, setup=False):
@@ -148,7 +149,7 @@ def launch(controller=None, setup=False):
     token = secrets.token_urlsafe(32)
     server = _WorkbenchServer(("127.0.0.1", 0), controller, token)
     port = server.server_address[1]
-    worker = threading.Thread(target=server.serve_forever, name="modernwpf-api", daemon=True)
+    worker = threading.Thread(target=server.serve_forever, name="layui-wpf-api", daemon=True)
     worker.start()
     if len(command) > 1 and command[1] == "run":
         command.append("--")

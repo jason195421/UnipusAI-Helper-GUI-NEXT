@@ -4,12 +4,13 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using System.Windows.Controls.Primitives;
-using ModernWpf;
-using ModernWpf.Controls;
+using LayUI.Wpf.Controls;
+using LayUI.Wpf.Enum;
 using WpfWrapPanel = System.Windows.Controls.WrapPanel;
 
 namespace UnipusAIHelper.UI;
@@ -25,16 +26,29 @@ public partial class MainWindow : Window
     private string _page = "home";
     private bool _setup;
     private bool _refreshing;
+    private bool _connected;
+    private bool _updatingUnitFilter;
     private readonly Dictionary<string, Control> _fields = new();
     private string _noticeText = "";
     private TextBlock? _noticeBlock;
+    private readonly List<LayButton> _navigationButtons = new();
+    private readonly List<TextBlock> _navigationIcons = new();
     private StackPanel? _taskRows;
-    private TextBox? _search;
-    private ComboBox? _unitFilter;
-    private ComboBox? _statusFilter;
-    private NumberBox? _studyMinutes;
-    private CheckBox? _studyAutoSubmit;
-    private CheckBox? _studyMuteMedia;
+    private LayTextBox? _search;
+    private LayComboBox? _unitFilter;
+    private LayComboBox? _statusFilter;
+    private LayNumericUpDown? _studyMinutes;
+    private LayCheckBox? _studyAutoSubmit;
+    private LayCheckBox? _studyMuteMedia;
+    private TextBlock? _taskCountValue;
+    private TextBlock? _progressValue;
+    private LayProgressBar? _taskProgressBar;
+    private TextBlock? _accountValue;
+    private TextBlock? _homeStatus;
+    private TextBlock? _homeModelInfo;
+    private TextBlock? _studyStatus;
+    private LayButton? _studyPauseButton;
+    private StackPanel? _recentLogRows;
 
     public MainWindow(string[] args)
     {
@@ -56,7 +70,6 @@ public partial class MainWindow : Window
         Loaded += async (_, _) =>
         {
             _settings = await LoadSettingsAsync();
-            ApplyTheme(Str(_settings, "theme_mode", "system"));
             await RefreshState();
             ShowPage(_setup ? "settings" : "home");
             _timer.Start();
@@ -76,14 +89,25 @@ public partial class MainWindow : Window
     private void BuildNavigation()
     {
         foreach (var (key, label, icon) in new[] {
-            ("home", "工作台", "⌂"), ("tasks", "课程任务", "▤"),
-            ("logs", "运行日志", "≡"), ("settings", "设置", "⚙") })
+            ("home", "工作台", "\uf015"), ("tasks", "课程任务", "\uf0ae"),
+            ("logs", "运行日志", "\uf022"), ("settings", "设置", "\uf013") })
         {
-            var button = new Button { Content = icon + "    " + label, HorizontalContentAlignment = HorizontalAlignment.Left,
-                Margin = new Thickness(0, 2, 0, 4), Padding = new Thickness(13, 10, 8, 10), Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0), Tag = key };
+            var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            content.Children.Add(new TextBlock { Text = icon, FontFamily = (FontFamily)FindResource("IconFont-FontAwesome"),
+                FontSize = 17, Width = 25, VerticalAlignment = VerticalAlignment.Center,
+                Foreground = (Brush)FindResource("SidebarMuted") });
+            _navigationIcons.Add((TextBlock)content.Children[0]);
+            content.Children.Add(new TextBlock { Text = label, FontSize = 14, VerticalAlignment = VerticalAlignment.Center,
+                Foreground = (Brush)FindResource("SidebarForeground") });
+            var button = new LayButton { Content = content,
+                Style = (Style)FindResource("NavigationButton"), Type = ButtonStyle.Customize,
+                Background = (Brush)FindResource("SidebarBackground"),
+                HoverBackground = (Brush)FindResource("SidebarSecondary"),
+                BorderBrush = Brushes.Transparent, Foreground = (Brush)FindResource("SidebarForeground"), Tag = key };
+            AutomationProperties.SetName(button, label);
             button.Click += (_, _) => ShowPage(key);
             Navigation.Children.Add(button);
+            _navigationButtons.Add(button);
         }
     }
 
@@ -96,18 +120,27 @@ public partial class MainWindow : Window
             using var response = await _http.GetAsync("/state");
             response.EnsureSuccessStatusCode();
             var stateText = await response.Content.ReadAsStringAsync();
+            var wasConnected = _connected;
+            _connected = true;
+            if (!wasConnected) SetNotice("");
             if (stateText == _lastStateJson) return;
             _lastStateJson = stateText;
             _state = JsonNode.Parse(stateText)?.AsObject() ?? new();
             Footer.Text = "版本 " + Str(_state, "version");
             StatusText.Text = Str(_state, "status");
-            if (_page == "home") PageHost.Content = CreateScroll(BuildHome());
+            StatusDot.Fill = Bool(_state, "busy")
+                ? (Brush)FindResource("Warning")
+                : Bool(_state, "ready") ? (Brush)FindResource("LayPrimary") : (Brush)FindResource("TextSecondary");
+            if (_page == "home") UpdateHomeState();
             if (_page == "tasks") UpdateTaskRows();
             if (_page == "logs") PageHost.Content = BuildLogs();
         }
         catch (Exception ex)
         {
+            _connected = false;
+            _lastStateJson = "";
             StatusText.Text = "正在连接工作台…";
+            StatusDot.Fill = (Brush)FindResource("Warning");
             SetNotice(ex.Message);
         }
         finally { _refreshing = false; }
@@ -134,9 +167,13 @@ public partial class MainWindow : Window
         _page = key;
         _fields.Clear();
         _noticeBlock = null;
-        _studyMinutes = null;
-        _studyAutoSubmit = null;
-        _studyMuteMedia = null;
+        foreach (var (button, index) in _navigationButtons.Select((button, index) => (button, index)))
+        {
+            var selected = new[] { "home", "tasks", "logs", "settings" }[index] == key;
+            button.Background = (Brush)FindResource(selected ? "LayPrimary" : "SidebarBackground");
+            button.HoverBackground = (Brush)FindResource(selected ? "LayPrimary" : "SidebarSecondary");
+            _navigationIcons[index].Foreground = (Brush)FindResource(selected ? "SidebarForeground" : "SidebarMuted");
+        }
         PageTitle.Text = key switch { "home" => "工作台", "tasks" => "课程任务", "logs" => "运行日志", _ => "设置" };
         PageSubtitle.Text = key switch {
             "home" => "课程进度与快捷操作", "tasks" => "筛选课程任务并选择要处理的内容",
@@ -148,20 +185,55 @@ public partial class MainWindow : Window
 
     private static ScrollViewer CreateScroll(UIElement child) => new() { Content = child, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private StackPanel PageStack() => new() { Margin = new Thickness(0, 0, 12, 0) };
-    private Border Card(UIElement child) => new() { Style = (Style)FindResource("Card"), Child = child };
-    private static TextBlock Heading(string text) => new() { Text = text, FontSize = 17, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 10) };
-    private static TextBlock Body(string text, double size = 14) => new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
-    private static Button ActionButton(string label, Action action, bool primary = false)
+    private LayGroupBox Card(UIElement child) => new() { Style = (Style)FindResource("Card"), Content = child };
+    private TextBlock Heading(string text) => new() { Text = text, Style = (Style)FindResource("SectionHeading") };
+    private static TextBlock Body(string text, double size = 14) => new() { Text = text, FontSize = size,
+        Foreground = (Brush)Application.Current.FindResource("TextSecondary"), TextWrapping = TextWrapping.Wrap };
+    private static LayButton ActionButton(string label, Action action, bool primary = false, bool danger = false)
     {
-        var button = new Button { Content = label, MinWidth = 90 };
-        if (primary) button.Style = (Style)Application.Current.FindResource("AccentButtonStyle");
+        var icon = ActionIcon(label);
+        UIElement content;
+        if (icon.Length > 0)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new TextBlock { Text = icon, FontFamily = (FontFamily)Application.Current.FindResource("IconFont-FontAwesome"),
+                FontSize = 14, Width = 20, VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
+            content = row;
+        }
+        else content = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
+        var button = new LayButton { Content = content, MinWidth = Math.Max(96, label.Length * 14 + 50),
+            Type = danger ? ButtonStyle.Danger : primary ? ButtonStyle.Default : ButtonStyle.Primary };
+        AutomationProperties.SetName(button, label);
         button.Click += (_, _) => action();
         return button;
     }
+
+    private static string ActionIcon(string label) => label switch
+    {
+        "扫描全部课程" or "刷新任务" => "\uf021",
+        "扫描当前单元" => "\uf002",
+        "处理已选任务" or "按所选任务开始" or "继续计时" => "\uf04b",
+        "处理当前页面" => "\uf0e7",
+        "停止" => "\uf04d",
+        "重启浏览器" => "\uf01e",
+        "仅计时当前页" => "\uf017",
+        "暂停" => "\uf04c",
+        "跳过当前段" => "\uf04e",
+        "清除计划" => "\uf014",
+        "全选" => "\uf046",
+        "选择必做" => "\uf006",
+        "选择未完成" => "\uf096",
+        "清除选择" => "\uf12d",
+        "复制日志" => "\uf0c5",
+        "检测 API" => "\uf1e6",
+        "保存设置" => "\uf0c7",
+        _ => ""
+    };
     private void AddNotice(Panel panel)
     {
         _noticeBlock = new TextBlock { Text = _noticeText,
-            Foreground = (Brush)FindResource("SystemControlForegroundBaseMediumBrush"),
+            Foreground = (Brush)FindResource("TextSecondary"),
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
         panel.Children.Add(_noticeBlock);
     }
@@ -175,15 +247,17 @@ public partial class MainWindow : Window
     {
         var stack = PageStack();
         var metrics = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 14) };
-        metrics.Children.Add(Card(Metric("发现任务", Arr(_state, "tasks").Count.ToString())));
+        metrics.Children.Add(Card(Metric("发现任务", Arr(_state, "tasks").Count.ToString(), out _taskCountValue)));
         var progress = Obj(_state, "progress");
-        metrics.Children.Add(Card(Metric("本次完成", Str(progress, "completed", "0") + " / " + Str(progress, "total", "0"))));
-        metrics.Children.Add(Card(Metric("当前账号", Str(_state, "account", "未连接账号"))));
+        metrics.Children.Add(Card(ProgressMetric(progress)));
+        metrics.Children.Add(Card(Metric("当前账号", Str(_state, "account", "未连接账号"), out _accountValue)));
         stack.Children.Add(metrics);
         var status = new StackPanel();
         status.Children.Add(Heading("运行状态"));
-        status.Children.Add(Body(Str(_state, "status", "等待登录"), 20));
-        status.Children.Add(Body("模型 · " + Str(_state, "model", "未配置") + "     版本 · " + Str(_state, "version")));
+        _homeStatus = Body(Str(_state, "status", "等待登录"), 20);
+        _homeModelInfo = Body("模型 · " + Str(_state, "model", "未配置") + "     版本 · " + Str(_state, "version"));
+        status.Children.Add(_homeStatus);
+        status.Children.Add(_homeModelInfo);
         var buttons = new WpfWrapPanel { Margin = new Thickness(0, 14, 0, 0) };
         buttons.Children.Add(ActionButton("扫描全部课程", () => Run("/action", new { action = "scan" }), true));
         buttons.Children.Add(ActionButton("扫描当前单元", () => Run("/action", new { action = "scan_unit" })));
@@ -194,32 +268,29 @@ public partial class MainWindow : Window
         status.Children.Add(buttons);
         var study = Obj(_state, "study");
         status.Children.Add(Heading("学习计时"));
-        status.Children.Add(Body(Bool(study, "available")
+        _studyStatus = Body(Bool(study, "available")
             ? $"{Str(study, "taskTitle")} · 已学习 {Str(study, "elapsedText")} · 剩余 {Str(study, "remainingText")}" +
               (Bool(study, "paused") ? " · 已暂停" : "") + (Bool(study, "submitting") ? " · 正在作答提交" : "")
-            : "选择课程任务后创建计划，或直接为浏览器当前题页计时。"));
+            : "选择课程任务后创建计划，或直接为浏览器当前题页计时。");
+        status.Children.Add(_studyStatus);
         var studyButtons = new WpfWrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-        var previousMinutes = _studyMinutes?.Value ?? 30;
-        if (previousMinutes < 1 || previousMinutes > 1440) previousMinutes = 30;
-        _studyMinutes = new NumberBox { Minimum = 1, Maximum = 1440,
-            Value = previousMinutes,
-            Width = 130, Margin = new Thickness(0, 0, 10, 0), PlaceholderText = "分钟" };
-        _studyAutoSubmit = new CheckBox { Content = "挂满后提交", IsChecked = _studyAutoSubmit?.IsChecked == true,
+        _studyMinutes = new LayNumericUpDown { Value = _studyMinutes?.Value ?? 30,
+            MinValue = 1, MaxValue = 1440, Increment = 1, Width = 130,
+            Margin = new Thickness(0, 0, 10, 0), ValueFormat = "0",
+            ToolTip = "请输入 1 到 1440 分钟" };
+        _studyAutoSubmit = new LayCheckBox { Content = "挂满后提交", IsChecked = _studyAutoSubmit?.IsChecked == true,
             VerticalAlignment = VerticalAlignment.Center };
-        _studyMuteMedia = new CheckBox { Content = "自动静音", IsChecked = _studyMuteMedia?.IsChecked ?? true,
+        _studyMuteMedia = new LayCheckBox { Content = "自动静音", IsChecked = _studyMuteMedia?.IsChecked ?? true,
             VerticalAlignment = VerticalAlignment.Center };
         studyButtons.Children.Add(_studyMinutes);
         studyButtons.Children.Add(_studyAutoSubmit);
         studyButtons.Children.Add(_studyMuteMedia);
-        studyButtons.Children.Add(ActionButton("按所选任务开始", () => Run("/study", new {
-            minutes = (int)(_studyMinutes?.Value ?? 30), autoSubmit = _studyAutoSubmit?.IsChecked == true,
-            muteMedia = _studyMuteMedia?.IsChecked == true }), true));
-        studyButtons.Children.Add(ActionButton("仅计时当前页", () => Run("/study/current", new {
-            minutes = (int)(_studyMinutes?.Value ?? 30), autoSubmit = _studyAutoSubmit?.IsChecked == true,
-            muteMedia = _studyMuteMedia?.IsChecked == true })));
+        studyButtons.Children.Add(ActionButton("按所选任务开始", () => StartStudy("/study"), true));
+        studyButtons.Children.Add(ActionButton("仅计时当前页", () => StartStudy("/study/current")));
         studyButtons.Children.Add(ActionButton("继续计时", () => Run("/study/resume")));
-        studyButtons.Children.Add(ActionButton(Bool(study, "paused") ? "继续计时" : "暂停",
-            () => Run("/study/pause", new { paused = !Bool(study, "paused") })));
+        _studyPauseButton = ActionButton(Bool(study, "paused") ? "继续计时" : "暂停",
+            () => Run("/study/pause", new { paused = !Bool(study, "paused") }));
+        studyButtons.Children.Add(_studyPauseButton);
         studyButtons.Children.Add(ActionButton("跳过当前段", () => Run("/study/skip")));
         studyButtons.Children.Add(ActionButton("清除计划", () => Run("/study/clear")));
         status.Children.Add(studyButtons);
@@ -227,28 +298,105 @@ public partial class MainWindow : Window
         stack.Children.Add(Card(status));
         var recent = new StackPanel();
         recent.Children.Add(Heading("最近日志"));
-        foreach (var row in Arr(_state, "logs").TakeLast(5).Reverse())
-            recent.Children.Add(Body(Str(row, "time") + "   " + Str(row, "message")));
+        _recentLogRows = new StackPanel();
+        recent.Children.Add(_recentLogRows);
+        UpdateRecentLogs();
         stack.Children.Add(Card(recent));
         return stack;
     }
 
-    private static UIElement Metric(string label, string value)
+    private static UIElement Metric(string label, string value, out TextBlock valueBlock)
     {
         var panel = new StackPanel();
         panel.Children.Add(Body(label, 13));
-        panel.Children.Add(new TextBlock { Text = value, FontSize = 24, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        valueBlock = new TextBlock { Text = value, FontSize = 24, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) };
+        panel.Children.Add(valueBlock);
         return panel;
+    }
+
+    private UIElement ProgressMetric(JsonObject progress)
+    {
+        var panel = new StackPanel();
+        panel.Children.Add(Body("本次完成", 13));
+        _progressValue = new TextBlock { Text = ProgressLabel(progress), FontSize = 24,
+            FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 10) };
+        panel.Children.Add(_progressValue);
+        _taskProgressBar = new LayProgressBar
+        {
+            Style = (Style)FindResource("LayProgressBarStyle"),
+            Minimum = 0,
+            Maximum = 100,
+            Value = ProgressPercent(progress),
+            Height = 12,
+            Radius = 6,
+            Foreground = (Brush)FindResource("LayPrimary"),
+            Background = (Brush)FindResource("CardBorder")
+        };
+        AutomationProperties.SetName(_taskProgressBar, "本次任务完成进度");
+        panel.Children.Add(_taskProgressBar);
+        return panel;
+    }
+
+    private static string ProgressLabel(JsonObject progress) =>
+        Str(progress, "completed", "0") + " / " + Str(progress, "total", "0");
+
+    private static double ProgressPercent(JsonObject progress)
+    {
+        if (!double.TryParse(Str(progress, "completed", "0"), out var completed) ||
+            !double.TryParse(Str(progress, "total", "0"), out var total) || total <= 0)
+            return 0;
+        return Math.Clamp(completed / total * 100, 0, 100);
+    }
+
+    private void UpdateHomeState()
+    {
+        if (_homeStatus == null) return;
+        var progress = Obj(_state, "progress");
+        _taskCountValue!.Text = Arr(_state, "tasks").Count.ToString();
+        _progressValue!.Text = ProgressLabel(progress);
+        _taskProgressBar!.Value = ProgressPercent(progress);
+        _accountValue!.Text = Str(_state, "account", "未连接账号");
+        _homeStatus.Text = Str(_state, "status", "等待登录");
+        _homeModelInfo!.Text = "模型 · " + Str(_state, "model", "未配置") + "     版本 · " + Str(_state, "version");
+        var study = Obj(_state, "study");
+        _studyStatus!.Text = Bool(study, "available")
+            ? $"{Str(study, "taskTitle")} · 已学习 {Str(study, "elapsedText")} · 剩余 {Str(study, "remainingText")}" +
+              (Bool(study, "paused") ? " · 已暂停" : "") + (Bool(study, "submitting") ? " · 正在作答提交" : "")
+            : "选择课程任务后创建计划，或直接为浏览器当前题页计时。";
+        _studyPauseButton!.Content = Bool(study, "paused") ? "继续计时" : "暂停";
+        UpdateRecentLogs();
+    }
+
+    private void UpdateRecentLogs()
+    {
+        if (_recentLogRows == null) return;
+        _recentLogRows.Children.Clear();
+        foreach (var row in Arr(_state, "logs").TakeLast(5).Reverse())
+            _recentLogRows.Children.Add(Body(Str(row, "time") + "   " + Str(row, "message")));
+    }
+
+    private void StartStudy(string path)
+    {
+        if (_studyMinutes == null || _studyMinutes.Value < 1 || _studyMinutes.Value > 1440)
+        {
+            SetNotice("学习时长需要填写 1 到 1440 之间的整数分钟。");
+            _studyMinutes?.Focus();
+            return;
+        }
+        var minutes = decimal.ToInt32(_studyMinutes.Value);
+        Run(path, new { minutes, autoSubmit = _studyAutoSubmit?.IsChecked == true,
+            muteMedia = _studyMuteMedia?.IsChecked == true });
     }
 
     private UIElement BuildTasks()
     {
         var stack = PageStack();
         var toolbar = new WpfWrapPanel();
-        _search = new TextBox { Width = 250, Margin = new Thickness(0, 0, 8, 8), ToolTip = "搜索任务" };
+        _search = new LayTextBox { Width = 250, Margin = new Thickness(0, 0, 8, 8), Watermark = "搜索任务" };
         _search.TextChanged += (_, _) => UpdateTaskRows();
-        _unitFilter = new ComboBox { Width = 190, Margin = new Thickness(0, 0, 8, 8) };
-        _statusFilter = new ComboBox { Width = 150, Margin = new Thickness(0, 0, 8, 8) };
+        _unitFilter = new LayComboBox { Width = 190, Margin = new Thickness(0, 0, 8, 8) };
+        _unitFilter.SelectionChanged += (_, _) => { if (!_updatingUnitFilter) UpdateTaskRows(); };
+        _statusFilter = new LayComboBox { Width = 150, Margin = new Thickness(0, 0, 8, 8) };
         foreach (var item in new[] { "全部状态", "未完成", "已完成", "必做" }) _statusFilter.Items.Add(item);
         _statusFilter.SelectedIndex = 0; _statusFilter.SelectionChanged += (_, _) => UpdateTaskRows();
         toolbar.Children.Add(_search); toolbar.Children.Add(_unitFilter); toolbar.Children.Add(_statusFilter);
@@ -258,7 +406,7 @@ public partial class MainWindow : Window
         toolbar.Children.Add(ActionButton("清除选择", () => SelectVisible("none")));
         stack.Children.Add(toolbar);
         var options = new WpfWrapPanel();
-        var exclude = new CheckBox { Content = "排除不计分任务", IsChecked = Bool(_state, "excludeUngraded") };
+        var exclude = new LayCheckBox { Content = "排除不计分任务", IsChecked = Bool(_state, "excludeUngraded") };
         exclude.Checked += (_, _) => Run("/exclude-ungraded", new { enabled = true });
         exclude.Unchecked += (_, _) => Run("/exclude-ungraded", new { enabled = false });
         options.Children.Add(exclude);
@@ -290,14 +438,19 @@ public partial class MainWindow : Window
         var selected = _unitFilter?.SelectedItem?.ToString();
         if (_unitFilter != null && (_unitFilter.Items.Count != units.Count + 1 || _unitFilter.Items.Cast<string>().Skip(1).Where((u, i) => i >= units.Count || u != units[i]).Any()))
         {
-            _unitFilter.Items.Clear(); _unitFilter.Items.Add("全部单元"); foreach (var item in units) _unitFilter.Items.Add(item);
-            _unitFilter.SelectedItem = units.Contains(selected ?? "") ? selected : "全部单元";
+            _updatingUnitFilter = true;
+            try
+            {
+                _unitFilter.Items.Clear(); _unitFilter.Items.Add("全部单元"); foreach (var item in units) _unitFilter.Items.Add(item);
+                _unitFilter.SelectedItem = units.Contains(selected ?? "") ? selected : "全部单元";
+            }
+            finally { _updatingUnitFilter = false; }
         }
         _taskRows.Children.Clear();
         foreach (var task in FilteredTasks())
         {
             var row = new DockPanel { LastChildFill = true, Margin = new Thickness(2, 7, 2, 7) };
-            var check = new CheckBox { IsChecked = Bool(task, "selected"), VerticalAlignment = VerticalAlignment.Center,
+            var check = new LayCheckBox { IsChecked = Bool(task, "selected"), VerticalAlignment = VerticalAlignment.Center,
                 IsEnabled = !Bool(_state, "busy") && !(Bool(_state, "excludeUngraded") && task["scored"]?.ToString() == "false") };
             var id = Str(task, "id");
             check.Checked += (_, _) => Run("/selection", new { ids = new[] { id }, selected = true });
@@ -336,20 +489,18 @@ public partial class MainWindow : Window
     private UIElement BuildSettings()
     {
         var stack = PageStack();
-        _settings = LoadSettings();
         AddSection(stack, "U校园账号", new[] { ("username", "用户名", false), ("password", "密码", true), ("url", "登录地址", false) });
         AddSection(stack, "AI 模型服务", new[] { ("api_key", "API Key", true), ("base_url", "API 地址", false), ("model", "模型名称", false), ("max_tokens", "最大 Tokens", false), ("temperature", "Temperature", false) });
         AddSection(stack, "服务令牌", new[] { ("token_full", "U校园访问令牌（可选）", true) });
         AddSection(stack, "答题与语音", new[] { ("score_threshold", "普通题达标分", false), ("record_score_threshold", "录音题达标分", false), ("target_accuracy", "目标正确率", false), ("skip_record_mode", "录音题处理方式", false), ("tts_voice", "语音音色", false), ("tts_proxy", "语音代理", false) });
         var options = new StackPanel(); options.Children.Add(Heading("偏好设置"));
         AddCombo(options, "browser", "浏览器", new[] { ("edge", "Microsoft Edge"), ("chrome", "Google Chrome") });
-        AddCombo(options, "theme_mode", "外观", new[] { ("system", "跟随系统"), ("light", "浅色"), ("dark", "深色") });
         AddCombo(options, "tts_engine", "语音引擎", new[] { ("auto", "自动"), ("edge", "Edge 在线语音"), ("sapi", "Windows 语音"), ("off", "关闭") });
-        AddCheck(options, "answer_api_enabled", "启用 AI 答案接口");
-        AddCheck(options, "debug_mode", "启用调试模式");
-        AddCheck(options, "screenshot", "保存任务截图");
-        AddCheck(options, "animations_enabled", "启用界面动画");
-        AddCheck(options, "update_check", "启动时检查更新");
+        AddSwitch(options, "answer_api_enabled", "启用 AI 答案接口");
+        AddSwitch(options, "debug_mode", "启用调试模式");
+        AddSwitch(options, "screenshot", "保存任务截图");
+        AddSwitch(options, "animations_enabled", "启用界面动画");
+        AddSwitch(options, "update_check", "启动时检查更新");
         stack.Children.Add(Card(options));
         var actions = new WpfWrapPanel();
         actions.Children.Add(ActionButton("保存设置", SaveSettings, true));
@@ -359,26 +510,10 @@ public partial class MainWindow : Window
         return stack;
     }
 
-    private JsonObject LoadSettings()
-    {
-        try { return JsonNode.Parse(_http.GetStringAsync("/settings").GetAwaiter().GetResult())?.AsObject() ?? new(); }
-        catch { return new(); }
-    }
-
     private async Task<JsonObject> LoadSettingsAsync()
     {
         try { return JsonNode.Parse(await _http.GetStringAsync("/settings"))?.AsObject() ?? new(); }
         catch { return new(); }
-    }
-
-    private static void ApplyTheme(string mode)
-    {
-        ThemeManager.Current.ApplicationTheme = mode.ToLowerInvariant() switch
-        {
-            "dark" => ApplicationTheme.Dark,
-            "light" => ApplicationTheme.Light,
-            _ => null
-        };
     }
 
     private void AddSection(Panel parent, string title, (string Key, string Label, bool Secret)[] fields)
@@ -390,14 +525,15 @@ public partial class MainWindow : Window
             Control box;
             if (field.Secret)
             {
-                var password = new PasswordBox { Password = Str(_settings, field.Key), MinWidth = 340,
-                    HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 5, 0, 12) };
+                var password = new LayPasswordBox { Text = Str(_settings, field.Key), MinWidth = 340,
+                    HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 5, 0, 12),
+                    Watermark = field.Label, IsShowPasswrod = false };
                 box = password;
             }
             else
             {
-                var text = new TextBox { Text = Str(_settings, field.Key), MinWidth = 340,
-                    HorizontalAlignment = HorizontalAlignment.Stretch };
+                var text = new LayTextBox { Text = Str(_settings, field.Key), MinWidth = 340,
+                    HorizontalAlignment = HorizontalAlignment.Stretch, Watermark = field.Label };
                 box = text;
             }
             _fields[field.Key] = box; panel.Children.Add(box);
@@ -408,36 +544,45 @@ public partial class MainWindow : Window
     private void AddCombo(Panel panel, string key, string label, (string Value, string Text)[] items)
     {
         panel.Children.Add(Body(label, 13));
-        var combo = new ComboBox { MinWidth = 260, HorizontalAlignment = HorizontalAlignment.Left, DisplayMemberPath = "Text", SelectedValuePath = "Value" };
+        var combo = new LayComboBox { MinWidth = 260, HorizontalAlignment = HorizontalAlignment.Left, DisplayMemberPath = "Text", SelectedValuePath = "Value" };
         foreach (var item in items) combo.Items.Add(new ComboOption(item.Value, item.Text));
         combo.SelectedValue = Str(_settings, key, items[0].Value);
-        if (key == "theme_mode")
-            combo.SelectionChanged += (_, _) => ApplyTheme(combo.SelectedValue?.ToString() ?? "system");
         _fields[key] = combo; panel.Children.Add(combo);
     }
 
-    private void AddCheck(Panel panel, string key, string label)
+    private void AddSwitch(Panel panel, string key, string label)
     {
-        var check = new CheckBox { Content = label, IsChecked = Bool(_settings, key) };
-        _fields[key] = check; panel.Children.Add(check);
+        var row = new StackPanel { Orientation = Orientation.Horizontal,
+            Margin = new Thickness(0, 5, 0, 10), VerticalAlignment = VerticalAlignment.Center };
+        var toggle = new LaySwitch { IsChecked = Bool(_settings, key), Width = 70, Height = 26,
+            Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = label };
+        AutomationProperties.SetName(toggle, label);
+        row.Children.Add(toggle);
+        row.Children.Add(Body(label, 14));
+        _fields[key] = toggle; panel.Children.Add(row);
     }
 
     private async void SaveSettings()
     {
-        var data = new Dictionary<string, object?>();
+        var data = new Dictionary<string, object?>
+        {
+            // LayUI-WPF currently uses its built-in light palette. Preserve any
+            // saved cross-platform appearance preference while editing settings.
+            ["theme_mode"] = Str(_settings, "theme_mode", "system")
+        };
         foreach (var (key, control) in _fields)
             data[key] = control switch {
-                PasswordBox secret => secret.Password,
-                TextBox text => text.Text,
-                ComboBox combo => combo.SelectedValue?.ToString(),
-                CheckBox check => check.IsChecked == true,
+                LayTextBox text => text.Text,
+                LayComboBox combo => combo.SelectedValue?.ToString(),
+                LaySwitch toggle => toggle.IsChecked,
+                LayCheckBox check => check.IsChecked == true,
                 _ => null
             };
         try
         {
             var result = await Request("/settings", data);
-            _settings = LoadSettings();
-            ApplyTheme(Str(_settings, "theme_mode", "system"));
+            _settings = await LoadSettingsAsync();
             SetNotice(Str(result, "message", "设置已保存"));
             if (_setup) { MessageBox.Show("配置已保存，请重新启动程序。", "UnipusAI-Helper"); Close(); }
         }

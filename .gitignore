@@ -38,6 +38,10 @@ whisper_models/*
 
 # Build toolchains / installer outputs
 .tools/
+layui/bin/
+layui/obj/
+layui/publish/
+# Ignore local build output left by the previous Windows UI directory.
 modernwpf/bin/
 modernwpf/obj/
 modernwpf/publish/

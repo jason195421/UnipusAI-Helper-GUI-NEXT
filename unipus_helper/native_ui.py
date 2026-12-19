@@ -1026,7 +1026,7 @@ class UiReloader(QObject):
 class NativeModernGUI(WorkbenchController):
     def mainloop(self, *, screenshot=None, close_after=None):
         if sys.platform == "win32":
-            from .modern_wpf_host import launch
+            from .layui_wpf_host import launch
             return launch(self)
         QQuickStyle.setStyle("Basic")
         app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
@@ -1134,7 +1134,7 @@ def run_setup_mode(*, close_after=None):
     the program to run the full workbench.
     """
     if sys.platform == "win32":
-        from .modern_wpf_host import launch
+        from .layui_wpf_host import launch
         return launch(setup=True)
     QQuickStyle.setStyle("Basic")
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
