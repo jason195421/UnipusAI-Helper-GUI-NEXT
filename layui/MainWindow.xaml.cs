@@ -1,5 +1,7 @@
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -29,12 +31,15 @@ public partial class MainWindow : Window
     private bool _refreshing;
     private bool _connected;
     private bool _updatingUnitFilter;
+    private bool _updatingTaskRows;
+    private string _taskGridSignature = "";
     private readonly Dictionary<string, Control> _fields = new();
     private string _noticeText = "";
     private TextBlock? _noticeBlock;
     private readonly List<LayButton> _navigationButtons = new();
     private readonly List<TextBlock> _navigationIcons = new();
     private LayDataGrid? _taskGrid;
+    private ObservableCollection<TaskGridRow>? _taskGridRows;
     private LayTextBox? _search;
     private LayComboBox? _unitFilter;
     private LayComboBox? _statusFilter;
@@ -160,7 +165,15 @@ public partial class MainWindow : Window
     private async void Run(string path, object? body = null)
     {
         try { await Request(path, body); SetNotice(""); await RefreshState(); }
-        catch (Exception ex) { SetNotice(ex.Message); }
+        catch (Exception ex)
+        {
+            if (path.StartsWith("/selection", StringComparison.Ordinal))
+            {
+                _lastStateJson = "";
+                await RefreshState();
+            }
+            SetNotice(ex.Message);
+        }
     }
 
     private void ShowPage(string key)
@@ -255,11 +268,11 @@ public partial class MainWindow : Window
                 VerticalAlignment = VerticalAlignment.Center } });
         var titleText = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
         titleText.Children.Add(new TextBlock { Text = "UnipusAI-Helper", FontSize = 21, FontWeight = FontWeights.SemiBold });
-        titleText.Children.Add(Body("Python 桌面版 · LayUI-WPF", 13));
+        titleText.Children.Add(Body("Python 桌面版 · LayUI-WPF Beta", 13));
         title.Children.Add(titleText);
         content.Children.Add(title);
         content.Children.Add(AboutRow("版本", version));
-        content.Children.Add(AboutRow("界面", "使用了 LayUI-WPF 框架，提供现代化的 Windows 界面"));
+        content.Children.Add(AboutRow("界面", "LayUI-WPF Beta，可在设置中切换回 Qt Quick"));
         content.Children.Add(AboutRow("功能", "U校园AI版刷课工具"));
         content.Children.Add(AboutRow("项目地址", "https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT"));
         content.Children.Add(new TextBlock { Text = "本项目是开源的，欢迎贡献代码和提出建议。",
@@ -445,6 +458,7 @@ public partial class MainWindow : Window
 
     private UIElement BuildTasks()
     {
+        _taskGridSignature = "";
         var stack = PageStack();
         var toolbar = new WpfWrapPanel();
         _search = new LayTextBox { Width = 250, Margin = new Thickness(0, 0, 8, 8), Watermark = "搜索任务" };
@@ -501,7 +515,39 @@ public partial class MainWindow : Window
             }
             finally { _updatingUnitFilter = false; }
         }
-        _taskGrid.ItemsSource = FilteredTasks().Select(TaskGridRow.From).ToList();
+        var rows = FilteredTasks().Select(TaskGridRow.From).ToList();
+        var signature = TaskGridSignature(rows);
+        _taskGrid.IsEnabled = !Bool(_state, "busy");
+        if (signature == _taskGridSignature) return;
+        _taskGridSignature = signature;
+        if (_taskGridRows != null && _taskGridRows.Select(row => row.Id).SequenceEqual(rows.Select(row => row.Id)))
+        {
+            _updatingTaskRows = true;
+            try
+            {
+                for (var i = 0; i < rows.Count; i++) _taskGridRows[i].UpdateFrom(rows[i]);
+            }
+            finally { _updatingTaskRows = false; }
+            return;
+        }
+        _taskGridRows = new ObservableCollection<TaskGridRow>(rows);
+        foreach (var row in _taskGridRows)
+            row.SelectionChanged = TaskGridRow_SelectionChanged;
+        _taskGrid.ItemsSource = _taskGridRows;
+    }
+
+    private static string TaskGridSignature(IEnumerable<TaskGridRow> rows) =>
+        JsonSerializer.Serialize(rows.Select(row => new
+        {
+            row.Id, row.Selected, row.Unit, row.Title, row.Section,
+            row.StatusText, row.ProgressPercent, row.ProgressText
+        }));
+
+    private void TaskGridRow_SelectionChanged(TaskGridRow row, bool selected)
+    {
+        if (_updatingTaskRows) return;
+        if (_taskGridRows != null) _taskGridSignature = TaskGridSignature(_taskGridRows);
+        Run("/selection", new { ids = new[] { row.Id }, selected });
     }
 
     private LayDataGrid BuildTaskGrid()
@@ -514,34 +560,38 @@ public partial class MainWindow : Window
             CanUserDeleteRows = false,
             IsReadOnly = false,
             NoDataTips = "暂无课程任务",
-            IsActive = true,
+            IsActive = false,
             MinHeight = 180,
             MaxHeight = 460,
             Margin = new Thickness(0, 4, 0, 4)
         };
-        var selection = new DataGridCheckBoxColumn
+        grid.Columns.Add(new DataGridTemplateColumn
         {
             Header = "选择",
             Width = 58,
-            Binding = new Binding(nameof(TaskGridRow.Selected)) { Mode = BindingMode.TwoWay },
-            IsReadOnly = false
-        };
-        grid.Columns.Add(selection);
+            CellTemplate = SelectionCellTemplate()
+        });
         grid.Columns.Add(new DataGridTextColumn { Header = "单元", Binding = new Binding(nameof(TaskGridRow.Unit)), Width = 130, IsReadOnly = true });
         grid.Columns.Add(new DataGridTextColumn { Header = "任务名称", Binding = new Binding(nameof(TaskGridRow.Title)), Width = new DataGridLength(1, DataGridLengthUnitType.Star), IsReadOnly = true });
         grid.Columns.Add(new DataGridTextColumn { Header = "章节", Binding = new Binding(nameof(TaskGridRow.Section)), Width = 160, IsReadOnly = true });
         grid.Columns.Add(new DataGridTextColumn { Header = "状态", Binding = new Binding(nameof(TaskGridRow.StatusText)), Width = 100, IsReadOnly = true });
         grid.Columns.Add(new DataGridTemplateColumn { Header = "进度", Width = 190, CellTemplate = ProgressCellTemplate() });
-        grid.CellEditEnding += (_, args) =>
-        {
-            if (args.Column != selection) return;
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (args.Row.Item is TaskGridRow row)
-                    Run("/selection", new { ids = new[] { row.Id }, selected = row.Selected });
-            }, DispatcherPriority.DataBind);
-        };
         return grid;
+    }
+
+    private DataTemplate SelectionCellTemplate()
+    {
+        var check = new FrameworkElementFactory(typeof(LayCheckBox));
+        check.SetResourceReference(FrameworkElement.StyleProperty, "LayCheckBoxStyle");
+        check.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        check.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        check.SetValue(ToggleButton.IsThreeStateProperty, false);
+        check.SetBinding(ToggleButton.IsCheckedProperty, new Binding(nameof(TaskGridRow.Selected))
+        {
+            Mode = BindingMode.TwoWay,
+            UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
+        });
+        return new DataTemplate { VisualTree = check };
     }
 
     private DataTemplate ProgressCellTemplate()
@@ -602,6 +652,7 @@ public partial class MainWindow : Window
         AddSwitch(options, "screenshot", "保存任务截图");
         AddSwitch(options, "animations_enabled", "启用界面动画");
         AddSwitch(options, "update_check", "启动时检查更新");
+        AddSwitch(options, "ui_backend", "使用 LayUI-WPF Beta（关闭后使用 Qt Quick）");
         stack.Children.Add(Card(options));
         var actions = new WpfWrapPanel();
         actions.Children.Add(ActionButton("保存设置", SaveSettings, true));
@@ -655,7 +706,10 @@ public partial class MainWindow : Window
     {
         var row = new StackPanel { Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 5, 0, 10), VerticalAlignment = VerticalAlignment.Center };
-        var toggle = new LaySwitch { IsChecked = Bool(_settings, key), Width = 70, Height = 26,
+        var isChecked = key == "ui_backend"
+            ? string.Equals(Str(_settings, key), "layui", StringComparison.OrdinalIgnoreCase)
+            : Bool(_settings, key);
+        var toggle = new LaySwitch { IsChecked = isChecked, Width = 70, Height = 26,
             Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center,
             ToolTip = label };
         AutomationProperties.SetName(toggle, label);
@@ -676,7 +730,9 @@ public partial class MainWindow : Window
             data[key] = control switch {
                 LayTextBox text => text.Text,
                 LayComboBox combo => combo.SelectedValue?.ToString(),
-                LaySwitch toggle => toggle.IsChecked,
+                LaySwitch toggle => key == "ui_backend"
+                    ? (toggle.IsChecked == true ? "layui" : "qt")
+                    : toggle.IsChecked,
                 LayCheckBox check => check.IsChecked == true,
                 _ => null
             };
@@ -690,16 +746,44 @@ public partial class MainWindow : Window
         catch (Exception ex) { SetNotice(ex.Message); }
     }
 
-    private sealed class TaskGridRow
+    private sealed class TaskGridRow : INotifyPropertyChanged
     {
+        private bool _selected;
+
         public string Id { get; init; } = "";
-        public bool Selected { get; set; }
-        public string Unit { get; init; } = "";
-        public string Title { get; init; } = "";
-        public string Section { get; init; } = "";
-        public string StatusText { get; init; } = "";
-        public double ProgressPercent { get; init; }
-        public string ProgressText { get; init; } = "0%";
+        public bool Selected
+        {
+            get => _selected;
+            set
+            {
+                if (_selected == value) return;
+                _selected = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Selected)));
+                SelectionChanged?.Invoke(this, value);
+            }
+        }
+        public string Unit { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string Section { get; set; } = "";
+        public string StatusText { get; set; } = "";
+        public double ProgressPercent { get; set; }
+        public string ProgressText { get; set; } = "0%";
+        public Action<TaskGridRow, bool>? SelectionChanged { get; set; }
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public void UpdateFrom(TaskGridRow source)
+        {
+            if (Selected != source.Selected) Selected = source.Selected;
+            if (Unit != source.Unit) { Unit = source.Unit; Changed(nameof(Unit)); }
+            if (Title != source.Title) { Title = source.Title; Changed(nameof(Title)); }
+            if (Section != source.Section) { Section = source.Section; Changed(nameof(Section)); }
+            if (StatusText != source.StatusText) { StatusText = source.StatusText; Changed(nameof(StatusText)); }
+            if (ProgressPercent != source.ProgressPercent) { ProgressPercent = source.ProgressPercent; Changed(nameof(ProgressPercent)); }
+            if (ProgressText != source.ProgressText) { ProgressText = source.ProgressText; Changed(nameof(ProgressText)); }
+        }
+
+        private void Changed(string propertyName) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 
         public static TaskGridRow From(JsonNode task)
         {

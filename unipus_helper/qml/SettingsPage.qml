@@ -35,6 +35,7 @@ Rectangle {
         debugCheck.checked = !!c.debug_mode
         screenshotCheck.checked = !!c.screenshot
         answerApiCheck.checked = c.answer_api_enabled !== false
+        layuiBetaCheck.checked = String(c.ui_backend || "qt").toLowerCase() === "layui"
     }
 
     function saveValues() {
@@ -59,6 +60,7 @@ Rectangle {
             "browser": browserField.text,
             "screenshot": screenshotCheck.checked,
             "answer_api_enabled": answerApiCheck.checked,
+            "ui_backend": layuiBetaCheck.checked ? "layui" : "qt",
             "theme_mode": PlatformInfo.themeMode,
             "animations_enabled": PlatformInfo.animationsEnabled
         })
@@ -148,6 +150,17 @@ Rectangle {
                     }
                 }
 
+                RowLayout {
+                    visible: PlatformInfo.isWindows
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "Windows 界面"; font.pixelSize: 14; font.weight: Font.Medium; Layout.fillWidth: true }
+                    UiSwitch {
+                        id: layuiBetaCheck; objectName: "layuiBetaSwitch"
+                        text: "使用 LayUI-WPF Beta（重启后生效）"
+                        checked: false
+                        hint: "默认使用原 Qt Quick 界面，开启后 Windows 下次启动使用 LayUI-WPF Beta"
+                    }
+                }
                 UiText { text: "账号与登录"; font.pixelSize: 15; font.weight: Font.DemiBold; color: Theme.ink; Layout.fillWidth: true; Layout.topMargin: 10 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.subtleLine }
 

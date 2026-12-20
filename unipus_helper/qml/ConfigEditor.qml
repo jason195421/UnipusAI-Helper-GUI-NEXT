@@ -51,6 +51,7 @@ ApplicationWindow {
         let values = {"token_full": tokenInput.text, "debug_mode": debugCheck.checked,
                       "screenshot": screenshotCheck.checked,
                       "answer_api_enabled": answerApiCheck.checked,
+                      "ui_backend": layuiBetaCheck.checked ? "layui" : "qt",
                       "update_check": updateCheck.checked,
                       "skip_record_mode": skipRecordCombo.currentValue || "off"}
         for (let i = 0; i < fields.count; ++i) {
@@ -346,6 +347,17 @@ ApplicationWindow {
                                     wrapMode: TextEdit.Wrap
                                     Accessible.name: "Token（可选）"
                                 }
+                            }
+                        }
+                        RowLayout {
+                            visible: PlatformInfo.isWindows
+                            Layout.fillWidth: true; spacing: 16
+                            UiText { Layout.preferredWidth: 150; text: "Windows 界面"; color: Theme.secondary; font.pixelSize: 13 }
+                            UiSwitch {
+                                id: layuiBetaCheck; objectName: "field_layui_beta"
+                                text: "使用 LayUI-WPF Beta（重启后生效）"
+                                checked: String(configEditor.values.ui_backend || "qt").toLowerCase() === "layui"
+                                Layout.fillWidth: true
                             }
                         }
                         RowLayout {

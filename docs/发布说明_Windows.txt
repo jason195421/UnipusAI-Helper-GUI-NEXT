@@ -88,6 +88,12 @@ UnipusAI-Helper v3.9.31 — Windows 安装版 / 便携版
       UNIPUS_THEME=dark|light   强制深色或浅色
       UNIPUS_ACCENT=#RRGGBB    自定义强调色
 
+Windows 界面（Beta）
+--------------------
+  * Windows 默认使用原 Qt Quick 界面。
+  * 在 Qt 设置页勾选「使用 LayUI-WPF Beta（重启后生效）」可切换到 LayUI-WPF。
+  * LayUI-WPF 设置页也保留同一个开关，关闭后重启即可回到 Qt Quick。
+
 注意
 ----
   * config.json、logs/ 均生成在本目录（与 exe 同级），升级时请保留 config.json。

@@ -99,7 +99,7 @@
                 <StackPanel DockPanel.Dock="Bottom" Margin="5,15,0,0">
                     <Border Height="1" Background="#40546A" Margin="0,0,8,13" />
                     <TextBlock x:Name="Footer" Text="版本" Foreground="{DynamicResource SidebarMuted}" FontSize="12" />
-                    <TextBlock Text="LayUI-WPF 桌面版" Foreground="#8293A3" FontSize="10" Margin="0,5,0,0" />
+                    <TextBlock Text="LayUI-WPF Beta · 可切换 Qt Quick" Foreground="#8293A3" FontSize="10" Margin="0,5,0,0" />
                     <lay:LayButton x:Name="AboutButton" Type="Customize" Height="36" Margin="0,15,8,0"
                                    HorizontalContentAlignment="Left" Padding="10,5" BorderThickness="0"
                                    Background="{DynamicResource SidebarSecondary}"

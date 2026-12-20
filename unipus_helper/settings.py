@@ -45,6 +45,8 @@ DEFAULT_CONFIG = {
     "update_check": True,
     "theme_mode": "system",
     "animations_enabled": True,
+    # Only Windows can opt in to LayUI-WPF Beta.
+    "ui_backend": "qt",
     # 浏览器后端：edge（默认）/ chrome，见 unipus_helper/browser.py
     "browser": "edge",
 }
@@ -67,6 +69,7 @@ def load_config():
     except (OSError, ValueError, TypeError):
         pass
     cfg.update(appearance_preferences(cfg))
+    cfg["ui_backend"] = normalize_ui_backend(cfg["ui_backend"])
     return cfg
 
 
@@ -80,6 +83,11 @@ def appearance_preferences(data):
         "theme_mode": mode if mode in ("system", "light", "dark") else "system",
         "animations_enabled": True if enabled is None else bool(enabled),
     }
+
+
+def normalize_ui_backend(value):
+    """Keep an unknown or old value on the stable Qt Quick client."""
+    return "layui" if isinstance(value, str) and value.strip().lower() == "layui" else "qt"
 
 
 def _as_text(value, default=""):
@@ -126,6 +134,7 @@ def normalize_config(data):
     low, high, canonical = parse_target_accuracy(data.get("target_accuracy", "100"))
     out["target_accuracy"] = canonical
     out["skip_record_mode"] = normalize_skip_record_mode(data.get("skip_record_mode", "off"))
+    out["ui_backend"] = normalize_ui_backend(data.get("ui_backend"))
     for key in ("debug_mode", "screenshot", "answer_api_enabled", "update_check"):
         value = data.get(key, DEFAULT_CONFIG[key])
         out[key] = value is True or (
@@ -186,7 +195,8 @@ class SettingsBridge(QObject):
             self.failed.emit("配置数据格式无效")
             return False
         try:
-            save_config(data)
+            # The built-in form edits only a subset of the configuration.
+            save_config({**load_config(), **data})
         except Exception as exc:
             self.failed.emit(str(exc))
             return False

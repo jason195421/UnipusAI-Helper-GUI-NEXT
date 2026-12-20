@@ -131,6 +131,7 @@ def _published_client():
     app_name = "UnipusAI-Helper.UI.exe"
     for candidate in (root / "layui" / app_name,
                       PACKAGE_ROOT.parent / "layui" / app_name,
+                      PACKAGE_ROOT.parent / "layui" / "publish" / app_name,
                       PACKAGE_ROOT.parent / "layui" / "bin" / "Release" / "net10.0-windows7.0" / "win-x64" / app_name,
                       PACKAGE_ROOT.parent / "layui" / "bin" / "Release" / "net10.0-windows7.0" / app_name):
         if candidate.is_file():

@@ -24,7 +24,8 @@ from shiboken6 import delete as delete_qt_object
 from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT, QML_DIR
 from .platform_theme import expose_platform_theme, register_platform_theme
-from .settings import SettingsBridge, appearance_preferences, load_config as load_workbench_config
+from .settings import (SettingsBridge, appearance_preferences, load_config as load_workbench_config,
+                       normalize_ui_backend)
 from .task_grading import score_text
 from .workbench_controller import (WorkbenchController, api_error_body, api_error_summary,
                                    is_model_missing_error, is_region_blocked_error,
@@ -54,6 +55,7 @@ DEFAULT_CONFIG = {
     "answer_api_enabled": True,
     "theme_mode": "system",
     "animations_enabled": True,
+    "ui_backend": "qt",
     "update_check": True,
 }
 
@@ -78,6 +80,7 @@ def load_config(path):
             cfg = json.load(f)
         merged = dict(DEFAULT_CONFIG)
         merged.update(cfg)
+        merged["ui_backend"] = normalize_ui_backend(merged["ui_backend"])
         return merged
     return dict(DEFAULT_CONFIG)
 
@@ -420,6 +423,7 @@ class ConfigEditor(QObject):
         data["answer_api_enabled"] = config_bool(data.get("answer_api_enabled", True), True)
         data["update_check"] = config_bool(data.get("update_check", True), True)
         data.update(appearance_preferences(data))
+        data["ui_backend"] = normalize_ui_backend(data.get("ui_backend"))
         try:
             data["max_tokens"] = int(data["max_tokens"])
         except (ValueError, TypeError):
@@ -467,6 +471,7 @@ def setup_first_run():
     configure_ui_font(app)
     editor = ConfigEditor(PROJECT_ROOT / "config.json", first_run=True)
     engine = QQmlApplicationEngine()
+    expose_platform_theme(engine.rootContext(), register_platform_theme(**appearance_preferences(editor.cfg)))
     engine.rootContext().setContextProperty("configEditor", editor)
     engine.load(QUrl.fromLocalFile(str(QML_DIR / "ConfigEditor.qml")))
     if not engine.rootObjects():
@@ -1023,11 +1028,27 @@ class UiReloader(QObject):
             pass
 
 
+def _run_layui_beta(config, controller=None):
+    """Return True if the optional Windows client handled this session."""
+    if sys.platform != "win32" or config.get("ui_backend") != "layui":
+        return False
+    try:
+        from .layui_wpf_host import launch
+        code = launch(setup=True) if controller is None else launch(controller)
+    except Exception as exc:  # Beta failure must not prevent the stable Qt client from opening.
+        logging.getLogger(__name__).warning("LayUI-WPF Beta 启动失败，已切换到 Qt Quick。%s", exc)
+        return False
+    if code != 0:
+        logging.getLogger(__name__).warning("LayUI-WPF Beta 异常退出（%s），已切换到 Qt Quick。", code)
+        return False
+    return True
+
+
 class NativeModernGUI(WorkbenchController):
     def mainloop(self, *, screenshot=None, close_after=None):
-        if sys.platform == "win32":
-            from .layui_wpf_host import launch
-            return launch(self)
+        config = load_workbench_config()
+        if _run_layui_beta(config, self):
+            return 0
         QQuickStyle.setStyle("Basic")
         app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
         app.setApplicationName("UnipusAI-Helper")
@@ -1035,7 +1056,7 @@ class NativeModernGUI(WorkbenchController):
         app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
         # Expose the shared platform theme before Main.qml loads so Theme.qml
         # can pick the WinUI 3 / macOS palette from the first frame.
-        platform = register_platform_theme(**appearance_preferences(load_workbench_config()))
+        platform = register_platform_theme(**appearance_preferences(config))
         app.styleHints().setColorScheme(platform.color_scheme())
         configure_ui_font(app)
         log_path = PROJECT_ROOT / "logs" / "native-ui.log"
@@ -1133,15 +1154,15 @@ def run_setup_mode(*, close_after=None):
     Saving the config (or closing the window) exits; the user then restarts
     the program to run the full workbench.
     """
-    if sys.platform == "win32":
-        from .layui_wpf_host import launch
-        return launch(setup=True)
+    config = load_workbench_config()
+    if _run_layui_beta(config):
+        return 0
     QQuickStyle.setStyle("Basic")
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
     app.setApplicationName("UnipusAI-Helper")
     app.setOrganizationName("UnipusAI-Helper")
     app.setWindowIcon(QIcon(str(QML_DIR / "icons" / "app.svg")))
-    platform = register_platform_theme(**appearance_preferences(load_workbench_config()))
+    platform = register_platform_theme(**appearance_preferences(config))
     app.styleHints().setColorScheme(platform.color_scheme())
     configure_ui_font(app)
 
