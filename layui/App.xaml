@@ -6,17 +6,53 @@
             <ResourceDictionary.MergedDictionaries>
                 <ResourceDictionary Source="pack://application:,,,/LayUI.Wpf;component/Themes/Default.xaml" />
             </ResourceDictionary.MergedDictionaries>
-            <SolidColorBrush x:Key="AppBackground" Color="#F3F6F8" />
+
+            <!-- 基础表面与文字 -->
+            <SolidColorBrush x:Key="AppBackground" Color="#F2F5F7" />
             <SolidColorBrush x:Key="CardBackground" Color="#FFFFFF" />
-            <SolidColorBrush x:Key="CardBorder" Color="#E6EBEF" />
-            <SolidColorBrush x:Key="TextPrimary" Color="#23262E" />
-            <SolidColorBrush x:Key="TextSecondary" Color="#7A8590" />
-            <SolidColorBrush x:Key="SidebarBackground" Color="#393D49" />
-            <SolidColorBrush x:Key="SidebarSecondary" Color="#2F323E" />
-            <SolidColorBrush x:Key="SidebarForeground" Color="#EAF0F4" />
-            <SolidColorBrush x:Key="SidebarMuted" Color="#B6BAC5" />
+            <SolidColorBrush x:Key="CardBorder" Color="#E3EAF0" />
+            <SolidColorBrush x:Key="DividerBrush" Color="#EDF2F5" />
+            <SolidColorBrush x:Key="TextPrimary" Color="#1C2833" />
+            <SolidColorBrush x:Key="TextSecondary" Color="#64748B" />
+            <SolidColorBrush x:Key="TextMuted" Color="#94A3B8" />
+
+            <!-- 品牌色 -->
             <SolidColorBrush x:Key="LayPrimary" Color="#009688" />
+            <SolidColorBrush x:Key="LayPrimaryHover" Color="#12A596" />
+            <SolidColorBrush x:Key="LayPrimaryDark" Color="#00796E" />
+            <SolidColorBrush x:Key="LayPrimaryLight" Color="#E6F5F3" />
             <SolidColorBrush x:Key="StatusBackground" Color="#E7F5F3" />
+            <SolidColorBrush x:Key="NoticeBorder" Color="#C5E6DF" />
+            <LinearGradientBrush x:Key="PrimaryGradient" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#16B5A5" Offset="0" />
+                <GradientStop Color="#009688" Offset="1" />
+            </LinearGradientBrush>
+
+            <!-- 侧栏 -->
+            <SolidColorBrush x:Key="SidebarBackground" Color="#1A2F34" />
+            <SolidColorBrush x:Key="SidebarSecondary" Color="#223A40" />
+            <SolidColorBrush x:Key="SidebarHover" Color="#21383E" />
+            <SolidColorBrush x:Key="SidebarForeground" Color="#EAF2F4" />
+            <SolidColorBrush x:Key="SidebarMuted" Color="#9BB1B8" />
+            <SolidColorBrush x:Key="SidebarBorder" Color="#2B434A" />
+            <LinearGradientBrush x:Key="SidebarBrush" StartPoint="0,0" EndPoint="0.7,1">
+                <GradientStop Color="#1D353B" Offset="0" />
+                <GradientStop Color="#132328" Offset="1" />
+            </LinearGradientBrush>
+
+            <!-- 语义色 -->
+            <SolidColorBrush x:Key="SuccessBrush" Color="#0E9F6E" />
+            <SolidColorBrush x:Key="SuccessSoft" Color="#E7F6F0" />
+            <SolidColorBrush x:Key="SuccessBorder" Color="#B9E4D3" />
+            <SolidColorBrush x:Key="WarningBrush" Color="#E08A00" />
+            <SolidColorBrush x:Key="WarningSoft" Color="#FFF4E0" />
+            <SolidColorBrush x:Key="DangerBrush" Color="#E5484D" />
+            <SolidColorBrush x:Key="DangerSoft" Color="#FDECEC" />
+            <SolidColorBrush x:Key="DangerBorder" Color="#F5C7C8" />
+            <SolidColorBrush x:Key="InfoBrush" Color="#2F80ED" />
+            <SolidColorBrush x:Key="InfoSoft" Color="#EAF2FE" />
+            <SolidColorBrush x:Key="NeutralSoft" Color="#F1F5F8" />
+            <SolidColorBrush x:Key="TableHeaderBackground" Color="#F6F9FB" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>
