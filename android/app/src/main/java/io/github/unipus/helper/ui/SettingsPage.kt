@@ -89,6 +89,67 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
                 },
             )
             PaddedBlock {
+                Text("主题色", style = MiuixTheme.textStyles.body2)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val accents = listOf("blue" to "蓝", "green" to "绿", "purple" to "紫", "amber" to "琥珀")
+                    accents.forEach { (value, label) ->
+                        TextButton(
+                            text = label,
+                            onClick = { controller.setThemeOption("accent_color", value) },
+                            modifier = Modifier.weight(1f),
+                            colors = if (config.optString("accent_color", "blue") == value) {
+                                ButtonDefaults.textButtonColorsPrimary()
+                            } else ButtonDefaults.textButtonColors(),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("调色板风格", style = MiuixTheme.textStyles.body2)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val styles = listOf("tonalSpot" to "标准", "neutral" to "中性", "vibrant" to "鲜艳", "expressive" to "表现")
+                    styles.forEach { (value, label) ->
+                        TextButton(
+                            text = label,
+                            onClick = { controller.setThemeOption("palette_style", value) },
+                            modifier = Modifier.weight(1f),
+                            colors = if (config.optString("palette_style", "tonalSpot").equals(value, true)) {
+                                ButtonDefaults.textButtonColorsPrimary()
+                            } else ButtonDefaults.textButtonColors(),
+                        )
+                    }
+                }
+            }
+            BasicComponent(
+                title = "动态取色",
+                summary = "由主题色生成整套 Miuix 配色；关闭则使用固定配色",
+                endActions = {
+                    Switch(
+                        checked = config.optBoolean("use_monet", true),
+                        onCheckedChange = { controller.setThemeOption("use_monet", it.toString()) },
+                    )
+                },
+            )
+            BasicComponent(
+                title = "毛玻璃效果",
+                summary = "底部导航与卡片使用 Miuix 玻璃模糊（需设备支持）",
+                endActions = {
+                    Switch(
+                        checked = config.optBoolean("use_blur", true),
+                        onCheckedChange = { controller.setThemeOption("use_blur", it.toString()) },
+                    )
+                },
+            )
+            BasicComponent(
+                title = "AMOLED 深色",
+                summary = "深色模式下使用纯黑背景",
+                endActions = {
+                    Switch(
+                        checked = config.optBoolean("amoled_dark"),
+                        onCheckedChange = { controller.setThemeOption("amoled_dark", it.toString()) },
+                    )
+                },
+            )
+            PaddedBlock {
                 NoteText("外观立即生效，点击保存后保留。处理任务时请保持应用在前台。")
             }
         }

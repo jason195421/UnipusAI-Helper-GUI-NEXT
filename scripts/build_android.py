@@ -22,7 +22,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / "android"
 TOOLS = ROOT / ".tools" / "android-toolchain"
-GRADLE_VERSION = "8.13"
+GRADLE_VERSION = "9.9.4"
+JAVA_VERSION = "25"
+ANDROID_PLATFORM = "platforms;android-37.2"
+ANDROID_PLATFORM_DIR = "platforms/android-37.2"
+BUILD_TOOLS = "build-tools;37.0.0"
+BUILD_TOOLS_DIR = "build-tools/37.0.0"
 
 
 def request(url):
@@ -67,16 +72,16 @@ def bootstrap_java():
     if platform.system() != "Windows":
         java_home = os.environ.get("JAVA_HOME")
         if not java_home:
-            raise RuntimeError("Install JDK 17 and set JAVA_HOME before building on this host.")
+            raise RuntimeError("Install JDK 25 and set JAVA_HOME before building on this host.")
         return Path(java_home)
-    folder = TOOLS / "jdk17"
+    folder = TOOLS / "jdk25"
     installed = list(folder.glob("*/bin/java.exe")) if folder.exists() else []
     if installed:
         return installed[0].parent.parent
-    url = "https://api.adoptium.net/v3/assets/latest/17/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse"
+    url = f"https://api.adoptium.net/v3/assets/latest/{JAVA_VERSION}/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse"
     with request(url) as response:
         package = json.load(response)[0]["binary"]["package"]
-    archive = download(package["link"], TOOLS / "downloads/jdk17.zip", package["checksum"])
+    archive = download(package["link"], TOOLS / "downloads/jdk25.zip", package["checksum"])
     extract(archive, folder)
     return next(folder.glob("*/bin/java.exe")).parent.parent
 
@@ -128,16 +133,18 @@ def install_sdk_packages(sdk, manager, environment):
     """Support both the legacy sdkmanager and the current Android CLI."""
     cli = manager.with_name("android.exe" if os.name == "nt" else "android")
     if cli.is_file():
-        for package in ("platform-tools", "platforms/android-35", "build-tools/35.0.0", "ndk/28.2.13676358", "cmake/3.22.1"):
+        for package in ("platform-tools", ANDROID_PLATFORM.replace(";", "/"), BUILD_TOOLS.replace(";", "/"),
+                        "ndk/28.2.13676358", "cmake/3.22.1"):
             subprocess.run(
                 [str(cli), f"--sdk={sdk}", "sdk", "install", package],
                 input="y\n" * 100, text=True, env=environment, check=True,
             )
     else:
         subprocess.run([str(manager), f"--sdk_root={sdk}", "--licenses"], input="y\n" * 100, text=True, env=environment, check=True)
-        subprocess.run([str(manager), f"--sdk_root={sdk}", "platform-tools", "platforms;android-35", "build-tools;35.0.0", "ndk;28.2.13676358", "cmake;3.22.1"], env=environment, check=True)
+        subprocess.run([str(manager), f"--sdk_root={sdk}", "platform-tools", ANDROID_PLATFORM, BUILD_TOOLS,
+                        "ndk;28.2.13676358", "cmake;3.22.1"], env=environment, check=True)
     aapt = "aapt2.exe" if os.name == "nt" else "aapt2"
-    for required in (sdk / "platforms/android-35/android.jar", sdk / "build-tools/35.0.0" / aapt):
+    for required in (sdk / ANDROID_PLATFORM_DIR / "android.jar", sdk / BUILD_TOOLS_DIR / aapt):
         if not required.is_file():
             raise RuntimeError(f"Android SDK install did not produce {required}")
 
@@ -165,7 +172,16 @@ def main():
     parser.add_argument("--setup-only", action="store_true", help="Only provision the isolated build toolchain")
     parser.add_argument("--gradle", default="gradle")
     parser.add_argument("--test", action="store_true", help="Compile Android instrumentation tests too")
+    parser.add_argument("--release", action="store_true", help="Build a signed release APK")
     args = parser.parse_args()
+    if args.release:
+        configured = (ANDROID / "keystore.properties").is_file() or all(
+            os.environ.get(key) for key in ("ANDROID_KEYSTORE_FILE", "ANDROID_KEYSTORE_PASSWORD",
+                                            "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"))
+        if not configured:
+            raise RuntimeError(
+                "Release build needs android/keystore.properties or ANDROID_KEYSTORE_FILE / "
+                "ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD.")
     if args.prepare_only:
         stage_python()
         return 0
@@ -185,12 +201,14 @@ def main():
         print("[android] Isolated toolchain is ready.", flush=True)
         return 0
     stage_python()
-    command = [gradle, "-p", str(ANDROID), "--no-daemon", f"-PpythonExecutable={sys.executable}", "assembleDebug"]
-    if args.test:
+    variant = "release" if args.release else "debug"
+    command = [gradle, "-p", str(ANDROID), "--no-daemon", f"-PpythonExecutable={sys.executable}",
+               "assembleRelease" if args.release else "assembleDebug"]
+    if args.test and not args.release:
         command.append("assembleDebugAndroidTest")
-    print("[android] Building standalone Android APK", flush=True)
+    print(f"[android] Building standalone Android {variant} APK", flush=True)
     subprocess.run(command, env=environment, check=True)
-    outputs = list((ANDROID / "app/build/outputs/apk/debug").glob("*.apk"))
+    outputs = list((ANDROID / f"app/build/outputs/apk/{variant}").glob("*.apk"))
     if not outputs:
         raise RuntimeError("Gradle completed without producing an APK.")
     for output in outputs:

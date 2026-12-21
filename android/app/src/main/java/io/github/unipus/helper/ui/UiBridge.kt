@@ -20,6 +20,8 @@ class UiBridge {
         private set
     var subtitle by mutableStateOf("正在启动手机工作台…")
         private set
+    var browserUrl by mutableStateOf("")
+        private set
     var snapshot by mutableStateOf(JSONObject())
         private set
     var config by mutableStateOf(JSONObject())
@@ -67,6 +69,7 @@ class UiBridge {
     fun sync(activity: MainActivity) {
         page = activity.pageName
         filter = activity.filterName
+        browserUrl = activity.browserUrl
         dark = activity.darkMode
         busy = activity.pageBusy
         audioBusy = activity.audioBusy

@@ -48,6 +48,9 @@ modernwpf/publish/
 .gradle/
 .cxx/
 android/local.properties
+android/keystore.properties
+android/*.jks
+android/*.keystore
 installer/*.exe
 installer/*.zip
 installer/*.dmg

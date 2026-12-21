@@ -87,7 +87,7 @@ class FakeController:
         self._lock = threading.RLock()
         self._status, self._error = "等待登录", ""
         self.ready, self.busy, self.closed = False, False, False
-        self.actions, self.logs, self.selections = [], [], []
+        self.actions, self.logs, self.selections, self.study_calls = [], [], [], []
 
     def snapshot(self):
         data = runtime._empty_snapshot()
@@ -119,6 +119,30 @@ class FakeController:
 
     def set_exclude_ungraded(self, enabled):
         return {"ok": True, "enabled": enabled}
+
+    def create_study_plan(self, minutes, auto_submit=False, mute_media=True):
+        self.study_calls.append(("batch", minutes, auto_submit, mute_media))
+        return {"ok": self.ready}
+
+    def create_current_study_plan(self, minutes, auto_submit=False, mute_media=True):
+        self.study_calls.append(("current", minutes, auto_submit, mute_media))
+        return {"ok": self.ready}
+
+    def resume_study(self):
+        self.study_calls.append(("resume",))
+        return {"ok": True}
+
+    def pause_study(self, paused):
+        self.study_calls.append(("pause", paused))
+        return {"ok": True}
+
+    def skip_study_segment(self):
+        self.study_calls.append(("skip",))
+        return {"ok": True}
+
+    def clear_study_plan(self):
+        self.study_calls.append(("clear",))
+        return {"ok": True}
 
     def test_api(self):
         return {"ok": True}
@@ -307,6 +331,32 @@ class AndroidRuntimeTests(unittest.TestCase):
         self.assertFalse(json.loads(runtime.command("not-a-command"))["ok"])
         self.assertFalse(json.loads(runtime.command("select", "[]"))["ok"])
 
+    def test_study_commands_forward_options_and_respect_pending_restart(self):
+        self.initialize()
+        controller = runtime._current.controller
+        controller.ready = True
+        payload = '{"minutes":45,"auto_submit":true,"mute_media":false}'
+        self.assertTrue(json.loads(runtime.command("study_start", payload))["ok"])
+        self.assertEqual(controller.study_calls[-1], ("batch", 45, True, False))
+        self.assertTrue(json.loads(runtime.command("study_current", payload))["ok"])
+        self.assertEqual(controller.study_calls[-1], ("current", 45, True, False))
+        for action, expected in (("study_resume", ("resume",)),
+                                 ("study_pause", ("pause", True)),
+                                 ("study_skip", ("skip",)),
+                                 ("study_clear", ("clear",))):
+            with self.subTest(action=action):
+                result = json.loads(runtime.command(action))
+                self.assertTrue(result["ok"])
+                self.assertEqual(controller.study_calls[-1], expected)
+        self.assertIn("study", json.loads(runtime.snapshot()))
+        invalid = json.loads(runtime.command("study_start", '{"minutes":"not-a-number"}'))
+        self.assertFalse(invalid["ok"])
+        self.assertIn("分钟数", invalid["error"])
+        self.assertTrue(json.loads(runtime.save_config('{"api_key":"changed"}'))["restart_required"])
+        self.assertFalse(json.loads(runtime.command("study_start", payload))["ok"])
+        self.assertFalse(json.loads(runtime.command("study_resume"))["ok"])
+        self.assertEqual(controller.study_calls[-1], ("clear",))
+
     def test_preference_save_preserves_credentials_and_unknown_fields(self):
         self.initialize(extra_feature={"keep": True})
         result = json.loads(runtime.save_config('{"theme_mode":"dark","animations_enabled":false}'))
@@ -318,6 +368,26 @@ class AndroidRuntimeTests(unittest.TestCase):
         self.assertEqual(saved["extra_feature"], {"keep": True})
         self.assertEqual(saved["theme_mode"], "dark")
         self.assertFalse(saved["animations_enabled"])
+
+    def test_theme_preferences_are_normalized_and_do_not_require_restart(self):
+        self.initialize()
+        config = runtime._normalize_config({
+            "accent_color": "green", "palette_style": "vibrant",
+            "use_monet": False, "use_blur": False, "amoled_dark": True,
+        })
+        self.assertEqual(config["accent_color"], "green")
+        self.assertEqual(config["palette_style"], "vibrant")
+        self.assertFalse(config["use_monet"])
+        self.assertFalse(config["use_blur"])
+        self.assertTrue(config["amoled_dark"])
+        self.assertEqual(runtime._normalize_config({"accent_color": "unknown", "palette_style": "bad"})["accent_color"], "blue")
+        self.assertEqual(runtime._normalize_config({"palette_style": "bad"})["palette_style"], "tonalspot")
+        result = json.loads(runtime.save_config(json.dumps({
+            "accent_color": "green", "palette_style": "vibrant",
+            "use_monet": False, "use_blur": False, "amoled_dark": True,
+        })))
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["restart_required"])
 
     def test_connection_change_requires_restart_and_reloads_config(self):
         self.initialize()

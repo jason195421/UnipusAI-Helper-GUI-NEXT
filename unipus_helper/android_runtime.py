@@ -27,6 +27,8 @@ DEFAULT_CONFIG = {
     "record_score_threshold": 70, "score_threshold": 80,
     "target_accuracy": "100", "browser": "chrome",
     "theme_mode": "system", "animations_enabled": True,
+    "accent_color": "blue", "palette_style": "tonalSpot",
+    "use_monet": True, "use_blur": True, "amoled_dark": False,
     # Android uses its native speech service; model downloads remain explicit.
     "tts_engine": "android", "skip_record_mode": "off", "screenshot": False,
     "answer_api_enabled": True,
@@ -96,6 +98,13 @@ def _normalize_config(data):
     mode = str(out.get("theme_mode", "system")).strip().lower()
     out["theme_mode"] = mode if mode in ("system", "light", "dark") else "system"
     out["animations_enabled"] = _bool(out.get("animations_enabled"), True)
+    accent = str(out.get("accent_color") or "blue").strip().lower()
+    out["accent_color"] = accent if accent in ("blue", "green", "purple", "amber") else "blue"
+    style = str(out.get("palette_style") or "tonalSpot").strip().lower()
+    out["palette_style"] = style if style in ("tonalspot", "neutral", "vibrant", "expressive") else "tonalspot"
+    out["use_monet"] = _bool(out.get("use_monet"), True)
+    out["use_blur"] = _bool(out.get("use_blur"), True)
+    out["amoled_dark"] = _bool(out.get("amoled_dark"))
     out["debug_mode"] = _bool(out.get("debug_mode"))
     out["screenshot"] = _bool(out.get("screenshot"))
     out["answer_api_enabled"] = _bool(out.get("answer_api_enabled"), True)
@@ -142,7 +151,12 @@ def _redact(message, config):
 
 def _preferences(config):
     return {"theme_mode": config.get("theme_mode", "system"),
-            "animations_enabled": config.get("animations_enabled", True)}
+            "animations_enabled": config.get("animations_enabled", True),
+            "accent_color": config.get("accent_color", "blue"),
+            "palette_style": config.get("palette_style", "tonalSpot"),
+            "use_monet": config.get("use_monet", True),
+            "use_blur": config.get("use_blur", True),
+            "amoled_dark": config.get("amoled_dark", False)}
 
 
 def _empty_snapshot(error=""):
@@ -153,6 +167,10 @@ def _empty_snapshot(error=""):
         "account": "未连接账号", "model": "未配置", "apiConfigured": False,
         "apiTesting": False, "apiStatus": "未检测", "apiOk": False, "apiFail": False,
         "progress": {"completed": 0, "total": 0},
+        "study": {"available": False, "running": False, "paused": False,
+                  "submitting": False, "canResume": False, "pendingSubmit": False,
+                  "current": 0, "segments": 0, "elapsedText": "0:00",
+                  "totalText": "0:00", "remainingText": "0:00", "taskTitle": ""},
         "platform": "android", "capabilities": dict(CAPABILITIES),
         "audio": {},
         "preferences": _preferences(DEFAULT_CONFIG), "configRestartRequired": False,
@@ -402,6 +420,29 @@ def command(action: str, payload_json: str = "{}") -> str:
             result = controller.select_tasks(mode, ids)
         elif action == "exclude_ungraded":
             result = controller.set_exclude_ungraded(_bool(payload.get("enabled")))
+        elif action in ("study_start", "study_current"):
+            if runtime.pending_restart:
+                return _json({"ok": False, "error": "设置已保存，请重新加载浏览器后再开始学习时长。"})
+            try:
+                minutes = int(payload.get("minutes", 30))
+            except (TypeError, ValueError, OverflowError):
+                return _json({"ok": False, "error": "学习时长必须是 1–1440 之间的分钟数。"})
+            options = {"auto_submit": _bool(payload.get("auto_submit")),
+                       "mute_media": _bool(payload.get("mute_media"), True)}
+            if action == "study_start":
+                result = controller.create_study_plan(minutes, **options)
+            else:
+                result = controller.create_current_study_plan(minutes, **options)
+        elif action == "study_resume":
+            if runtime.pending_restart:
+                return _json({"ok": False, "error": "设置已保存，请重新加载浏览器后继续学习时长。"})
+            result = controller.resume_study()
+        elif action == "study_pause":
+            result = controller.pause_study(_bool(payload.get("paused"), True))
+        elif action == "study_skip":
+            result = controller.skip_study_segment()
+        elif action == "study_clear":
+            result = controller.clear_study_plan()
         elif action == "test_api":
             result = controller.test_api()
         elif action == "mark_ready":
@@ -435,7 +476,7 @@ def save_config(config_json: str) -> str:
         changed.update(_object(config_json))
         changed = _normalize_config(changed)
         _write_config(path, changed)
-        operational = (set(old) | set(changed)) - {"theme_mode", "animations_enabled"}
+        operational = (set(old) | set(changed)) - set(_preferences(changed))
         restart = any(old.get(key) != changed.get(key) for key in operational)
         if runtime is not None:
             runtime.config = changed

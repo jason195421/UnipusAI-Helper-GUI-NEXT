@@ -14,17 +14,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.state.ToggleableState
@@ -40,15 +45,23 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
-import top.yukonga.miuix.kmp.basic.NavigationBar
-import top.yukonga.miuix.kmp.basic.NavigationBarItem
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassDefaults
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.ThemeColorSpec
+import top.yukonga.miuix.kmp.theme.ThemeController
+import java.util.Locale
 
 private val TabKeys = listOf("browser", "tasks", "logs", "settings")
 private val TabLabels = listOf("课程浏览器", "任务", "日志", "设置")
@@ -76,8 +89,53 @@ fun attachUnipusUi(
 
 @Composable
 fun UnipusApp(bridge: UiBridge, controller: MainActivity, browserHost: FrameLayout) {
-    val palette = remember(bridge.dark) { miuixPalette(bridge.dark) }
-    MiuixTheme(colors = palette) {
+    val accent = bridge.config.optString("accent_color", "blue")
+    val amoled = bridge.config.optBoolean("amoled_dark")
+    val monet = bridge.config.optBoolean("use_monet", true)
+    val blur = bridge.config.optBoolean("use_blur", true)
+    val paletteStyle = bridge.config.optString("palette_style", "tonalSpot")
+    val themeMode = bridge.config.optString("theme_mode", "system")
+
+    val screen: @Composable () -> Unit = { UnipusScreen(bridge, controller, browserHost, blur) }
+    if (monet) {
+        val colorMode = when (themeMode) {
+            "dark" -> ColorSchemeMode.MonetDark
+            "light" -> ColorSchemeMode.MonetLight
+            else -> ColorSchemeMode.MonetSystem
+        }
+        val colorController = ThemeController(
+            colorSchemeMode = colorMode,
+            keyColor = themeKeyColor(accent),
+            paletteStyle = themePaletteStyle(paletteStyle),
+            colorSpec = ThemeColorSpec.Spec2025,
+            isDark = bridge.dark,
+        )
+        MiuixTheme(controller = colorController) {
+            val colors = MiuixTheme.colorScheme
+            MiuixTheme(colors = if (amoled) colors.copy(surface = Color.Black) else colors) {
+                screen()
+            }
+        }
+    } else {
+        MiuixTheme(colors = miuixPalette(bridge.dark, accent, amoled)) {
+            screen()
+        }
+    }
+}
+
+@Composable
+private fun UnipusScreen(
+    bridge: UiBridge,
+    controller: MainActivity,
+    browserHost: FrameLayout,
+    blurEnabled: Boolean,
+) {
+    val backdrop = rememberMiuixBlurBackdrop(blurEnabled)
+    Box(
+        Modifier.fillMaxSize().then(
+            if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier
+        ),
+    ) {
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -96,15 +154,22 @@ fun UnipusApp(bridge: UiBridge, controller: MainActivity, browserHost: FrameLayo
                 )
             },
             bottomBar = {
-                NavigationBar {
-                    TabKeys.forEachIndexed { index, key ->
-                        NavigationBarItem(
-                            selected = bridge.page == key,
-                            onClick = { controller.showPage(key) },
-                            icon = ImageVector.vectorResource(TabIcons[index]),
-                            label = TabLabels[index],
-                        )
-                    }
+                Box(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                    GlassNavigationBar(
+                        items = TabLabels.mapIndexed { index, label ->
+                            GlassNavigationItem(
+                                icon = ImageVector.vectorResource(TabIcons[index]),
+                                label = label,
+                                contentDescription = label,
+                            )
+                        },
+                        selectedIndex = TabKeys.indexOf(bridge.page).coerceAtLeast(0),
+                        onSelect = { controller.showPage(TabKeys[it]) },
+                        backdrop = backdrop,
+                        style = GlassDefaults.style(bridge.dark),
+                        defaultWindowInsetsPadding = false,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
                 }
             },
         ) { padding ->
@@ -119,7 +184,7 @@ fun UnipusApp(bridge: UiBridge, controller: MainActivity, browserHost: FrameLayo
                     )
                     when (bridge.page) {
                         "tasks" -> TasksPage(bridge, controller)
-                        "logs" -> LogsPage(bridge)
+                        "logs" -> LogsPage(bridge, controller)
                         "settings" -> SettingsPage(bridge, controller)
                         else -> Unit
                     }
@@ -142,12 +207,23 @@ private fun pageTitle(page: String): String = when (page) {
 private fun BrowserBar(bridge: UiBridge, controller: MainActivity) {
     var showOptions by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface)) {
+        val url = bridge.browserUrl
+        if (url.isNotEmpty()) {
+            Text(
+                text = if (url.length > 96) url.take(93) + "…" else url,
+                style = MiuixTheme.textStyles.footnote2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(text = "后退", onClick = { controller.goBack() }, modifier = Modifier.weight(1f))
+            TextButton(text = "前进", onClick = { controller.goForward() }, modifier = Modifier.weight(1f))
             TextButton(text = "更多", onClick = { showOptions = true }, modifier = Modifier.weight(1f))
             TextButton(
                 text = "登录完成",
@@ -168,6 +244,7 @@ private fun BrowserBar(bridge: UiBridge, controller: MainActivity) {
             DialogRow("扫描当前单元") { showOptions = false; controller.scanUnit() }
             DialogRow("切换浏览器窗口") { showOptions = false; controller.openWindows() }
             DialogRow("允许网页使用麦克风") { showOptions = false; controller.requestMicrophone() }
+            DialogRow("重新加载课程浏览器") { showOptions = false; controller.restartBrowser() }
         }
         Spacer(Modifier.height(8.dp))
         TextButton(
@@ -235,8 +312,13 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
     val busy = bridge.busy
     val ready = state.optBoolean("ready")
     val filter = bridge.filter
+    var query by rememberSaveable { mutableStateOf("") }
+    var minutes by rememberSaveable { mutableStateOf("30") }
+    var autoSubmit by rememberSaveable { mutableStateOf(false) }
+    var muteMedia by rememberSaveable { mutableStateOf(true) }
     var done = 0
     var selectedCount = 0
+    val needle = query.trim().lowercase(Locale.ROOT)
     val visible = ArrayList<JSONObject>()
     for (index in 0 until tasks.length()) {
         val task = tasks.optJSONObject(index) ?: continue
@@ -246,6 +328,11 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
         if (filter == "pending" && finished) continue
         if (filter == "done" && !finished) continue
         if (filter == "required" && !task.optBoolean("required")) continue
+        if (needle.isNotEmpty()) {
+            val haystack = (task.optString("title") + " " + task.optString("unit")
+                    + " " + task.optString("section")).lowercase(Locale.ROOT)
+            if (!haystack.contains(needle)) continue
+        }
         visible.add(task)
     }
     PageBackground {
@@ -280,6 +367,37 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                         modifier = Modifier.weight(1f),
                     ) { Text(if (busy) "停止" else "开始处理") }
                 }
+            }
+            item {
+                Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                    TextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = "搜索任务、单元或章节",
+                        useLabelAsPlaceholder = true,
+                        singleLine = true,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    BasicComponent(
+                        title = "排除不计分题目",
+                        summary = "扫描和批量选择时跳过明确不计分的任务",
+                        endActions = {
+                            Switch(
+                                checked = state.optBoolean("excludeUngraded"),
+                                onCheckedChange = { controller.setExcludeUngraded(it) },
+                            )
+                        },
+                    )
+                }
+            }
+            item {
+                StudyPanel(
+                    state = state, controller = controller, busy = busy,
+                    minutes = minutes, onMinutesChange = { minutes = it },
+                    autoSubmit = autoSubmit, onAutoSubmitChange = { autoSubmit = it },
+                    muteMedia = muteMedia, onMuteMediaChange = { muteMedia = it },
+                )
             }
             item {
                 TabRow(
@@ -331,6 +449,117 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
 }
 
 @Composable
+private fun StudyPanel(
+    state: JSONObject,
+    controller: MainActivity,
+    busy: Boolean,
+    minutes: String,
+    onMinutesChange: (String) -> Unit,
+    autoSubmit: Boolean,
+    onAutoSubmitChange: (Boolean) -> Unit,
+    muteMedia: Boolean,
+    onMuteMediaChange: (Boolean) -> Unit,
+) {
+    val study = state.optJSONObject("study") ?: JSONObject()
+    val running = study.optBoolean("running")
+    val available = study.optBoolean("available")
+    val paused = study.optBoolean("paused")
+    val submitting = study.optBoolean("submitting")
+    val canResume = study.optBoolean("canResume")
+    val elapsed = study.optDouble("elapsedMs", 0.0).toFloat()
+    val total = study.optDouble("totalMs", 0.0).toFloat().coerceAtLeast(1f)
+    val parsed = minutes.toIntOrNull()
+    val validMinutes = parsed != null && parsed in 1..1440
+    Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+        Text("学习时长", style = MiuixTheme.textStyles.body1)
+        Spacer(Modifier.height(6.dp))
+        TextField(
+            value = minutes,
+            onValueChange = onMinutesChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = "总分钟数（1–1440）",
+            useLabelAsPlaceholder = true,
+            singleLine = true,
+            enabled = !running,
+        )
+        Spacer(Modifier.height(4.dp))
+        BasicComponent(
+            title = "挂满后提交",
+            summary = "每段计时结束后自动作答并确认提交",
+            endActions = { Switch(checked = autoSubmit, onCheckedChange = onAutoSubmitChange) },
+        )
+        BasicComponent(
+            title = "自动静音媒体",
+            summary = "计时期间静音题目页媒体，结束后恢复",
+            endActions = { Switch(checked = muteMedia, onCheckedChange = onMuteMediaChange) },
+        )
+        if (available) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (submitting) "时长已满，正在作答提交：" + study.optString("taskTitle")
+                    else (if (paused) "已暂停：" else "学习中：") + study.optString("taskTitle")
+                        + " · " + study.optString("elapsedText") + " / " + study.optString("totalText")
+                        + " · 本段剩 " + study.optString("remainingText")
+                        + " · 第 " + (study.optInt("current", 0) + 1) + " / " + study.optInt("segments", 0) + " 段",
+                style = MiuixTheme.textStyles.footnote2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+            LinearProgressIndicator(
+                progress = (elapsed / total).coerceIn(0f, 1f),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        if (running) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { controller.pauseStudy(!paused) },
+                    modifier = Modifier.weight(1f),
+                    enabled = !submitting,
+                ) { Text(if (paused) "继续计时" else "暂停计时") }
+                Button(
+                    onClick = { controller.skipStudySegment() },
+                    modifier = Modifier.weight(1f),
+                    enabled = !submitting,
+                ) { Text("跳过本段") }
+            }
+        } else if (available) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { controller.resumeStudy() },
+                    modifier = Modifier.weight(1f),
+                    enabled = canResume && !busy,
+                    colors = ButtonDefaults.buttonColorsPrimary(),
+                ) { Text("继续上次进度") }
+                Button(
+                    onClick = { controller.clearStudyPlan() },
+                    modifier = Modifier.weight(1f),
+                    enabled = !busy,
+                ) { Text("清除进度") }
+            }
+            if (study.optBoolean("pendingSubmit")) {
+                Spacer(Modifier.height(4.dp))
+                Text("上次进度有内容待作答提交，继续后会先完成提交。", style = MiuixTheme.textStyles.footnote2)
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { if (parsed != null) controller.startStudy(parsed, autoSubmit, muteMedia) },
+                    modifier = Modifier.weight(1f),
+                    enabled = validMinutes && !busy,
+                    colors = ButtonDefaults.buttonColorsPrimary(),
+                ) { Text("开始计时") }
+                Button(
+                    onClick = { if (parsed != null) controller.startCurrentStudy(parsed, autoSubmit, muteMedia) },
+                    modifier = Modifier.weight(1f),
+                    enabled = validMinutes && !busy,
+                ) { Text("仅挂当前页") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TaskCard(task: JSONObject, busy: Boolean, controller: MainActivity) {
     val selected = task.optBoolean("selected")
     val id = task.optString("id")
@@ -351,43 +580,83 @@ private fun TaskCard(task: JSONObject, busy: Boolean, controller: MainActivity) 
 private fun taskMeta(task: JSONObject): String {
     val parts = ArrayList<String>()
     parts.add(task.optString("unit", "当前单元"))
+    val section = task.optString("section")
+    if (section.isNotEmpty() && section != "课程任务") parts.add(section)
     parts.add(if (task.optBoolean("required")) "必修" else "选修")
-    parts.add(
-        when (task.optString("status")) {
-            "done" -> "已完成"
-            "doing" -> "进行中"
-            else -> "未完成"
-        },
-    )
+    val scored = task.opt("scored")
+    if (scored == true) parts.add("计分") else if (scored == false) parts.add("不计分")
+    val statusText = task.optString("statusText")
+    parts.add(if (statusText.isNotEmpty()) statusText else when (task.optString("status")) {
+        "done" -> "已完成"
+        "doing" -> "进行中 · 可继续"
+        else -> "未完成"
+    })
     val score = task.opt("score")
-    if (score != null && score != JSONObject.NULL) parts.add(score.toString() + " 分")
+    if (score != null && score != JSONObject.NULL) {
+        parts.add(score.toString() + " 分" + if (task.optBoolean("score_abnormal")) "（异常）" else "")
+    }
     return parts.joinToString(" · ")
 }
 
 @Composable
-private fun LogsPage(bridge: UiBridge) {
+private fun LogsPage(bridge: UiBridge, controller: MainActivity) {
     val logs: JSONArray = bridge.snapshot.optJSONArray("logs") ?: JSONArray()
-    val start = maxOf(0, logs.length() - 150)
+    var query by rememberSaveable { mutableStateOf("") }
+    val needle = query.trim().lowercase(Locale.ROOT)
+    val entries = ArrayList<Pair<Int, JSONObject>>()
+    for (index in 0 until logs.length()) {
+        val entry = logs.optJSONObject(index) ?: continue
+        if (needle.isNotEmpty() && !entry.optString("message").lowercase(Locale.ROOT).contains(needle)) continue
+        entries.add(index to entry)
+    }
+    val visible = entries.takeLast(150)
+    val listState = rememberLazyListState()
+    LaunchedEffect(visible.size, needle) {
+        if (visible.isNotEmpty()) listState.animateScrollToItem(visible.size - 1)
+    }
     PageBackground {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (logs.length() == 0) {
-                item {
-                    Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
-                        Text(
-                            text = "暂无日志",
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = "筛选日志内容",
+                    useLabelAsPlaceholder = true,
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        text = "复制日志",
+                        onClick = { controller.copyLogs() },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        text = "分享 / 导出",
+                        onClick = { controller.exportLogs() },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
-            for (index in start until logs.length()) {
-                val entry = logs.optJSONObject(index) ?: continue
-                item(key = "log-" + entry.optString("id", index.toString())) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                state = listState,
+                contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (visible.isEmpty()) {
+                    item {
+                        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                            Text(
+                                text = if (logs.length() == 0) "暂无日志" else "没有匹配的日志",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                    }
+                }
+                items(items = visible, key = { (index, _) -> "log-" + index }) { (index, entry) ->
                     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                         Text(
                             text = entry.optString("time") + " · " + entry.optString("level", "info"),

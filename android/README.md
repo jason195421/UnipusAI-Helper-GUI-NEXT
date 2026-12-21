@@ -15,21 +15,25 @@
 
 | 功能 | 安卓实现与边界 |
 | --- | --- |
-| 界面 | 「课程浏览器」「任务」「日志」「设置」四个触屏页面，使用 miuix（Compose）组件重做，保留深色模式、跟随系统和动画开关。 |
-| 浏览器 | 应用内 WebView；通过逐 frame 的消息代理执行脚本，提供元素查询、输入、点击、iframe 和窗口切换等兼容接口，不启动桌面 WebDriver 可执行文件。 |
+| 界面 | 「课程浏览器」「任务」「日志」「设置」四个触屏页面，使用 miuix（Compose）组件重做，保留深色模式、跟随系统和动画开关。任务页支持搜索、计分筛选和学习时长面板；日志页支持筛选、复制与分享，并自动滚动到最新记录。 |
+| 浏览器 | 应用内 WebView；通过逐 frame 的消息代理执行脚本，提供元素查询、输入、点击、iframe 和窗口切换等兼容接口，不启动桌面 WebDriver 可执行文件。底部提供后退 / 前进、当前网址和重新加载入口；渲染进程退出后会提示重新加载浏览器。 |
 | 登录 | 可填写账号密码自动登录，也可直接在内置网页手动登录；验证码和人机验证仍由用户完成。 |
-| 任务 | 复用现有目录扫描、选择、筛选、开始 / 停止和文本题目处理逻辑。真实网站页面变化仍可能需要调整选择器。 |
+| 任务 | 复用现有目录扫描、选择、筛选、开始 / 停止和文本题目处理逻辑。支持按任务名 / 单元 / 章节搜索、排除不计分题目、查看平台状态文案与分数异常；「进行中」任务会提示可继续。真实网站页面变化仍可能需要调整选择器。 |
+| 学习时长 | 与桌面版共用分段计时、过短抽样 / 过长轮播、自动静音、挂满后提交和进度续跑。进度写入应用私有目录的 `study_session.json`，进程重建后可在任务页继续或清除。 |
 | AI 接口 | 使用轻量 HTTP 兼容客户端；无需在 APK 中安装桌面的 OpenAI SDK 或 Pydantic 原生扩展。API 地址、Key 和模型需与所选服务匹配。 |
 | 官方答案接口 | 保留实验性接口路径；安卓 AES 解密通过 Android 标准密码库桥接，接口可用性与返回内容仍取决于服务端。 |
 | 语音转写 | 通过 Android NDK 的 whisper.cpp 与 FFmpeg 共享库在手机本地解码、转写。英语 `tiny.en` 模型单独下载并校验，不在手机运行桌面 FFmpeg 或 PyTorch。模型和本地库都就绪后才提供转写。 |
 | 自动录音与朗读 | 复用现有 WebAudio 虚拟麦克风注入流程。原声或系统 TextToSpeech 合成的 WAV 直接交给网页录音器，不通过扬声器回录。默认使用 `tts_engine=android`、`skip_record_mode=off`；缺引擎、离线英语语音或网页音频能力时明确提示，仍需按真实课程验证兼容性。 |
 | 语音设置 | 展示系统 TTS / 离线语音与本地模型状态，支持英语试听、模型下载进度与取消。录音/朗读开关保存后需重新加载浏览器；不会在启动时自动下载模型或语音数据。 |
 | 手动网页录音 | 可由用户申请应用麦克风权限，再逐次允许网页使用麦克风；是否可录音仍受页面与系统 WebView 支持情况影响。 |
-| 后台运行 | 没有持续后台任务服务。处理任务时保持应用在前台；切到后台或系统回收后，不保证自动化持续执行。 |
+| 后台运行 | 没有持续后台任务服务。处理任务时保持应用在前台；切到后台或系统回收后，不保证自动化持续执行。学习时长进度与已选任务状态会保存在应用私有目录，重建后可继续，但计时的连续性不作保证。 |
+| 麦克风权限 | 手动网页录音通过「更多 → 允许网页使用麦克风」申请；拒绝后给出明确提示，且不影响使用本地语音的自动录音注入。 |
 
 ## 界面实现
 
 界面由 [miuix](https://github.com/miuix-kotlin-multiplatform/miuix) 的 Compose 组件（`top.yukonga.miuix.kmp:miuix-ui`）构建，页面结构为 `Scaffold` + `TopAppBar`（标题与状态副标题）+ `NavigationBar`（四个页签，图标为 `res/drawable/ic_tab_*.xml` 自绘矢量）+ 页面内容；弹窗统一使用 `OverlayDialog`，卡片使用 `Card`，列表行使用 `BasicComponent`。主题颜色在 `ui/Palette.kt` 中按原有的浅色 / 深色配色映射到 miuix 的 `lightColorScheme()` / `darkColorScheme()`。
+
+视觉语言参考 [InstallerX Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)：分组卡片与 `BasicComponent` 行构成设置结构；底部导航使用 `miuix-glass` 的 `GlassNavigationBar`，由 `miuix-blur` 的 `LayerBackdrop` 采样页面内容，设备不支持 RenderEffect 时自动退回纯色；主题由 Miuix `ThemeController` 按种子色和调色板风格生成，可切换动态取色、AMOLED 纯黑与毛玻璃开关。当前没有引入参考项目的模糊状态卡与 OS4 玻璃顶栏封装，顶栏仍是普通 `TopAppBar`。
 
 Java 侧仍是控制器：`MainActivity` 负责 WebView 内核、Chaquopy 运行时、语音与模型导入，只通过公开方法接收界面动作；`ui/UiBridge.kt` 把控制器状态发布为 Compose 可观察快照，`ui/UnipusApp.kt`、`ui/SettingsPage.kt` 是四个页面的 Compose 实现。浏览器仍是同一份 `BrowserKernel` 的 WebView，用 `AndroidView` 承载，不重建内核。
 
@@ -45,13 +49,19 @@ Java 侧仍是控制器：`MainActivity` 负责 WebView 内核、Chaquopy 运行
 7. 按需筛选、勾选任务，再点击「开始处理」。运行记录在「日志」查看；停止操作会请求核心停止当前处理。
 8. 直接处理网页当前题目时，在「任务」点击「处理当前页」并确认。
 
+### 搜索、筛选与学习时长
+
+「任务」页顶部的搜索框可按任务名、单元或章节过滤当前列表；「排除不计分题目」开关会调用与桌面版相同的筛选逻辑。任务行会显示平台状态文案、计分标记和分数异常提示。
+
+学习时长面板与桌面版共用一套进度：填写 1–1440 分钟，按需开启「挂满后提交」和「自动静音媒体」，再点「开始计时」（按已选任务分配）或「仅挂当前页」。运行中可暂停 / 继续、跳过本段；停止后下次打开应用会保留上次进度，点「继续上次进度」即可接着做。切换账号或重新扫描课程后，若课程与进度不匹配，需要清除进度再开始。
+
 录音、朗读及音视频转写前，请按下方步骤检查「设置 → 录音与离线语音」。从旧版本升级时，原来明确保存的 `off/all` 选项会保留，需要自行开启并保存。
 
 「课程浏览器 → 更多」还提供刷新、打开登录页和切换课程窗口。遇到网页新开窗口后，可以从「切换浏览器窗口」选取相应窗口。
 
 ### 深色模式与动画
 
-「设置 → 外观与动效」可切换深色模式、恢复跟随系统，或关闭界面动画。外观在当前界面即时预览，点击「保存设置」后保留。动画还会尊重设备的系统动画设置。
+「设置 → 外观与动效」可切换深色模式、恢复跟随系统，或关闭界面动画；还可选择种子色（蓝 / 绿 / 紫 / 琥珀）、调色板风格（标准 / 中性 / 鲜艳 / 表现），以及动态取色、毛玻璃和 AMOLED 纯黑开关。外观在当前界面即时预览，点击「保存设置」后保留。动画还会尊重设备的系统动画设置；毛玻璃在不支持 RenderEffect 的设备上自动使用纯色导航。
 
 账号、API Key、登录地址等修改不会在运行中的题目处理线程里强行替换。先停止当前任务、保存，再点击「重新加载课程浏览器」。未重新加载时，运行时会提示应用已保存的新设置。
 
@@ -100,11 +110,11 @@ Java 侧仍是控制器：`MainActivity` 负责 WebView 内核、Chaquopy 运行
 
 ## 本地构建
 
-在仓库根目录执行命令，而不是在手机上执行。构建机需要 Python 3.12；已有工具链时还需要 JDK 17、Gradle 8.13，以及 Android SDK 的 `platform-tools`、`platforms;android-35`、`build-tools;35.0.0`、`ndk;28.2.13676358` 和 `cmake;3.22.1`。运行 JavaScript 单测时另需 Node.js。
+在仓库根目录执行命令，而不是在手机上执行。构建机需要 Python 3.12；已有工具链时还需要 JDK 25、Gradle 9.9.4，以及 Android SDK 的 `platform-tools`、`platforms;android-37.2`、`build-tools;37.0.0`、`ndk;28.2.13676358` 和 `cmake;3.22.1`。运行 JavaScript 单测时另需 Node.js。
 
 Android 工程使用 Chaquopy 嵌入 CPython 3.12；具体 Android Gradle Plugin、Chaquopy、Kotlin、Compose 和 WebKit 版本固定在 `android/build.gradle.kts`、`android/app/build.gradle.kts`。无需安装整个桌面版 `requirements.txt` 来打包安卓应用。
 
-界面使用 Kotlin + Compose，因此构建机需要 Kotlin 2.4.x 与 Compose 编译器插件（由 Gradle 按 `libs` 之外声明的版本自动解析）。`compileSdk` 仍为 35：miuix 0.9.x 的 AAR 元数据声明 `minCompileSdk=37`，而本工程的 SDK 与 CI 只安装 API 35，所以 `android/app/build.gradle.kts` 里显式关闭了 `*AarMetadata` 检查任务，仅跳过这条元数据门槛，不改动实际编译目标。若以后把 SDK 提到 37，可以删除该绕过。
+界面使用 Kotlin + Compose，并采用 AGP 9 的内置 Kotlin 支持（不再单独应用 `org.jetbrains.kotlin.android` 插件）；Compose 编译器插件为 2.5.0，Compose 运行时为 1.13.1。Miuix 升级到 0.9.5-rc06，包含 `miuix-blur` 与 `miuix-glass` 模块；其 AAR 元数据要求 `minCompileSdk=37` 且 `minCompileMinorSdk=2`，因此本工程 `compileSdk=37`、`compileSdkMinor=2`、`targetSdk=37`，不再跳过 AAR 元数据检查。
 
 Gradle 的本地音频准备任务会调用 `scripts/prepare_android_audio.py`，下载并校验固定版本的 whisper.cpp 源码及 LGPL FFmpeg 共享库与对应源码。下载缓存放在 `.tools/android-audio/`，生成输入放在 `android/app/build/`；NDK 为两种 ABI 构建 JNI 接口。APK 内使用共享库，不需要执行手机上无法运行的桌面命令。模型数据不随构建脚本从用户目录复制，仍由应用内的明确下载操作获取。
 
@@ -132,7 +142,7 @@ py -3.12 scripts/build_android.py --bootstrap --test
 
 ### 已有工具链
 
-保证 `JAVA_HOME` 指向 JDK 17，设置好 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，并让 Gradle 8.13 在 PATH 中：
+保证 `JAVA_HOME` 指向 JDK 25，设置好 `ANDROID_HOME` / `ANDROID_SDK_ROOT`，并让 Gradle 9.9.4 在 PATH 中：
 
 ```bash
 python3.12 scripts/build_android.py --gradle gradle --test
@@ -152,7 +162,25 @@ android/app/build/outputs/apk/debug/app-debug.apk
 python scripts/build_android.py --prepare-only
 ```
 
-`--prepare-only` 不构建 APK。当前工程没有配置应用商店 release / AAB 发布流程。
+`--prepare-only` 不构建 APK；它也不会生成签名包。当前工程没有配置应用商店 AAB 发布流程。
+
+### Release 签名 APK
+
+本地签名包需要自己准备 Java keystore。`python scripts/build_android.py --release` 会先确认签名材料存在，再调用 Gradle `assembleRelease`；产物在 `android/app/build/outputs/apk/release/`。签名材料有两种提供方式，优先读取文件：
+
+1. 仓库根目录的 `android/keystore.properties`（已加入 `.gitignore`）：
+
+```properties
+storeFile=release.jks
+storePassword=你的库密码
+keyAlias=你的别名
+keyPassword=你的密钥密码
+```
+
+   `storeFile` 相对 `android/` 目录解析，keystore 文件也放在 `android/` 下且不要提交。
+2. 或设置环境变量 `ANDROID_KEYSTORE_FILE`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。四项必须齐全，否则脚本会以明确错误退出，不会产出未签名包。
+
+不要把密码写进提交的文件或 CI 日志。普通开发验证继续使用 `assembleDebug`，不需要签名材料。
 
 ## GitHub Actions
 
@@ -163,6 +191,7 @@ python scripts/build_android.py --prepare-only
 - 音频适配与录音注入也有独立的 Python / JavaScript 检查；设备测试包含系统语音后端、合成 WAV 归一化、取消与本地语音接口。
 - 手动运行时，勾选 `run_device_tests` 才会启动 API 35 的 `x86_64` 模拟器并执行离线 WebView 仪器测试；默认不运行设备测试。
 - 成功构建后上传 `unipus-helper-android-debug` artifact。这里是 Actions 产物上传，不会自动创建 GitHub Release。
+- 当仓库配置了 `ANDROID_KEYSTORE_B64`（keystore 文件的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD` 四个 Secrets 时，工作流会额外构建并上传 `unipus-helper-android-release` 签名包；缺少任一项则只构建 debug 包，不会失败。
 - 仪器测试报告上传为 `android-test-reports`；没有执行设备测试时，该报告目录可能不存在。
 
 ## 验证命令与范围

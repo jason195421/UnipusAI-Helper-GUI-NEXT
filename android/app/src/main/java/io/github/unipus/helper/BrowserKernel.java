@@ -169,6 +169,16 @@ public final class BrowserKernel {
         }
     }
 
+    public void goForward() {
+        requireUi();
+        if (destroyed || currentWindow == null) return;
+        Tab tab = tabs.get(currentWindow);
+        if (tab != null && tab.view.canGoForward()) {
+            invalidateFrames(tab, "Document changed during forward navigation");
+            tab.view.goForward();
+        }
+    }
+
     public void reload() {
         requireUi();
         if (destroyed || currentWindow == null) return;
@@ -356,7 +366,7 @@ public final class BrowserKernel {
             }
             @Override public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
                 closeTab(tab);
-                notifyError("浏览器渲染进程已退出，请重新打开浏览器窗口。");
+                notifyError("浏览器渲染进程已退出，请在「更多」中重新加载课程浏览器后继续。");
                 return true;
             }
         });

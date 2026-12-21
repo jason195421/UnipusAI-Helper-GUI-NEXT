@@ -1,6 +1,9 @@
 package io.github.unipus.helper;
 
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
@@ -18,6 +21,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import androidx.activity.ComponentActivity;
+import androidx.core.content.FileProvider;
 import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
@@ -72,6 +76,7 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     private JSONObject config = new JSONObject();
     private String page = "browser";
     private String filter = "all";
+    private String browserUrl = "";
     private FrameLayout browserHost;
     private BrowserKernel browser;
     private int canvas;
@@ -146,6 +151,7 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
 
     public String getPageName() { return page; }
     public String getFilterName() { return filter; }
+    public String getBrowserUrl() { return browserUrl; }
     public boolean getDarkMode() { return dark; }
     public boolean getPageBusy() {
         return state.optBoolean("busy") || audioBusy || mediaState.optBoolean("busy");
@@ -185,7 +191,8 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
         dark = mode.equals("dark") || (mode.equals("system") &&
             (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
         setTheme(dark ? R.style.Theme_UnipusHelper_Dark : R.style.Theme_UnipusHelper);
-        canvas = Color.parseColor(dark ? "#181E28" : "#F4F7FB");
+        boolean amoled = dark && config.optBoolean("amoled_dark");
+        canvas = Color.parseColor(amoled ? "#000000" : dark ? "#181E28" : "#F4F7FB");
         getWindow().setStatusBarColor(canvas);
         getWindow().setNavigationBarColor(canvas);
         getWindow().getDecorView().setSystemUiVisibility(dark ? 0
@@ -215,7 +222,13 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     }
 
     public void setAnimationsEnabled(boolean enabled) {
-        put(config, "animations_enabled", enabled);
+        setThemeOption("animations_enabled", String.valueOf(enabled));
+    }
+
+    /** Visual-only options apply immediately and never require reloading the browser. */
+    public void setThemeOption(String key, String value) {
+        put(config, key, value == null ? "" : value);
+        if (key.equals("accent_color") || key.equals("amoled_dark")) applyPalette();
         publish();
     }
 
@@ -260,6 +273,7 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     }
 
     public void goBack() { if (browser != null) browser.goBack(); }
+    public void goForward() { if (browser != null) browser.goForward(); }
     public void reloadPage() { if (browser != null) browser.reload(); }
     public void loadLoginPage() {
         if (browser != null) browser.loadUrl(config.optString("url", DEFAULT_LOGIN_URL));
@@ -276,6 +290,78 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
         JSONObject payload = new JSONObject();
         put(payload, "mode", mode);
         invoke("select_mode", payload);
+    }
+
+    public void setExcludeUngraded(boolean enabled) {
+        JSONObject payload = new JSONObject();
+        put(payload, "enabled", enabled);
+        invoke("exclude_ungraded", payload);
+    }
+
+    public void startStudy(int minutes, boolean autoSubmit, boolean muteMedia) {
+        studyCommand("study_start", minutes, autoSubmit, muteMedia);
+    }
+
+    public void startCurrentStudy(int minutes, boolean autoSubmit, boolean muteMedia) {
+        studyCommand("study_current", minutes, autoSubmit, muteMedia);
+    }
+
+    private void studyCommand(String action, int minutes, boolean autoSubmit, boolean muteMedia) {
+        JSONObject payload = new JSONObject();
+        put(payload, "minutes", minutes);
+        put(payload, "auto_submit", autoSubmit);
+        put(payload, "mute_media", muteMedia);
+        invoke(action, payload);
+    }
+
+    public void resumeStudy() { invoke("study_resume", new JSONObject()); }
+
+    public void pauseStudy(boolean paused) {
+        JSONObject payload = new JSONObject();
+        put(payload, "paused", paused);
+        invoke("study_pause", payload);
+    }
+
+    public void skipStudySegment() { invoke("study_skip", new JSONObject()); }
+    public void clearStudyPlan() { invoke("study_clear", new JSONObject()); }
+
+    // ---------------------------------------------------------------- log sharing
+
+    private String logsText() {
+        JSONArray logs = state.optJSONArray("logs");
+        StringBuilder text = new StringBuilder();
+        if (logs != null) for (int i = 0; i < logs.length(); i++) {
+            JSONObject entry = logs.optJSONObject(i);
+            if (entry == null) continue;
+            text.append(entry.optString("time")).append(" · ")
+                .append(entry.optString("level", "info")).append(" · ")
+                .append(entry.optString("message")).append('\n');
+        }
+        return text.length() == 0 ? "暂无日志" : text.toString();
+    }
+
+    public void copyLogs() {
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) throw new IllegalStateException("剪贴板不可用");
+            clipboard.setPrimaryClip(ClipData.newPlainText("UnipusAI Helper 运行日志", logsText()));
+            toast("运行日志已复制");
+        } catch (Exception error) { toast("复制失败：" + error.getClass().getSimpleName()); }
+    }
+
+    public void exportLogs() {
+        try {
+            File folder = new File(getCacheDir(), "shared");
+            if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("无法创建分享目录");
+            File file = new File(folder, "unipus-logs-" + System.currentTimeMillis() + ".txt");
+            Files.write(file.toPath(), logsText().getBytes(StandardCharsets.UTF_8));
+            android.net.Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", file);
+            Intent intent = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "UnipusAI Helper 运行日志")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(intent, "分享运行日志"));
+        } catch (Exception error) { toast("导出失败：" + error.getClass().getSimpleName()); }
     }
 
     public void toggleTask(String id, boolean selected) {
@@ -321,7 +407,8 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     private void invoke(String action, JSONObject payload) {
         if (runtime == null) { toast("工作台还在启动，请稍候"); return; }
         if ((audioBusy || mediaState.optBoolean("busy")) && (action.equals("scan") || action.equals("scan_unit")
-                || action.equals("run") || action.equals("quick") || action.equals("restart"))) {
+                || action.equals("run") || action.equals("quick") || action.equals("restart")
+                || action.equals("study_start") || action.equals("study_current") || action.equals("study_resume"))) {
             toast("请先完成或停止当前语音操作"); return;
         }
         worker.execute(() -> {
@@ -366,12 +453,14 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     }
 
     @Override public void onPageState(String url, boolean loading) {
+        browserUrl = url == null ? "" : url;
         if (page.equals("browser")) {
             try {
                 String host = android.net.Uri.parse(url).getHost();
                 if (host != null && !host.isEmpty()) bridge.postSubtitle((loading ? "正在加载 · " : "") + host);
             } catch (Exception ignored) { }
         }
+        bridge.sync(this);
     }
     @Override public void onError(String message) { main.post(() -> toast(message)); }
     @Override public void onDiagnostic(String message) {
@@ -538,6 +627,18 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
             .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try { startActivityForResult(picker, MODEL_PICK_REQUEST); }
         catch (ActivityNotFoundException | SecurityException unavailable) { toast("此设备无法打开系统文件选择器"); }
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(request, permissions, grantResults);
+        if (request != 31 || closed) return;
+        boolean granted = grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            toast("麦克风权限已允许，请在网页中重新开始录音");
+        } else {
+            toast("未获得麦克风权限；自动录音使用本地语音，不受此权限影响");
+            onDiagnostic("网页手动录音被系统拒绝：麦克风权限未授予，可在系统设置中调整。");
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {

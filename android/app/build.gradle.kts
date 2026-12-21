@@ -1,20 +1,36 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("com.chaquo.python")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Release signing is optional for local debug builds. Never commit keystore.properties
+// or the keystore itself; CI injects both from repository secrets.
+val signingFile = rootProject.file("keystore.properties")
+val signingValues = if (signingFile.isFile) {
+    Properties().apply { signingFile.inputStream().use { load(it) } }
+} else null
+val envStore = System.getenv("ANDROID_KEYSTORE_FILE")
+val envPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val envAlias = System.getenv("ANDROID_KEY_ALIAS")
+val envKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = signingValues != null || (
+    !envStore.isNullOrEmpty() && !envPassword.isNullOrEmpty()
+        && !envAlias.isNullOrEmpty() && !envKeyPassword.isNullOrEmpty())
+
 android {
     namespace = "io.github.unipus.helper"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 2
     ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId = "io.github.unipus.helper"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 4
-        versionName = "3.9.31-android.4"
+        targetSdk = 37
+        versionCode = 6
+        versionName = "3.9.31-android.6"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake { arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" }
@@ -22,8 +38,31 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.toVersion(25)
+        targetCompatibility = JavaVersion.toVersion(25)
+    }
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                if (signingValues != null) {
+                    storeFile = rootProject.file(signingValues.getProperty("storeFile"))
+                    storePassword = signingValues.getProperty("storePassword")
+                    keyAlias = signingValues.getProperty("keyAlias")
+                    keyPassword = signingValues.getProperty("keyPassword")
+                } else {
+                    storeFile = rootProject.file(envStore!!)
+                    storePassword = envPassword!!
+                    keyAlias = envAlias!!
+                    keyPassword = envKeyPassword!!
+                }
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
+        }
     }
     buildFeatures {
         compose = true
@@ -48,12 +87,6 @@ tasks.configureEach {
     if (name == "preBuild" || name.startsWith("configureCMake")) dependsOn(prepareNativeAudio)
 }
 
-// miuix 0.9.2 publishes minCompileSdk=37, while this app only compiles against API 35.
-// Keep the SDK requirement of the app (and CI) unchanged and skip that metadata gate.
-tasks.configureEach {
-    if (name.startsWith("check") && name.endsWith("AarMetadata")) enabled = false
-}
-
 chaquopy {
     defaultConfig {
         version = "3.12"
@@ -66,18 +99,22 @@ chaquopy {
 }
 
 kotlin {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-    }
+    jvmToolchain(25)
 }
 
 dependencies {
+    val miuix = "0.9.5-rc06"
     implementation("androidx.webkit:webkit:1.14.0")
-    implementation("androidx.activity:activity-compose:1.12.4")
-    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.2")
-    implementation("androidx.compose.ui:ui:1.11.2")
-    implementation("androidx.compose.foundation:foundation:1.11.2")
-    implementation("androidx.compose.runtime:runtime:1.11.2")
+    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("top.yukonga.miuix.kmp:miuix-core-android:$miuix")
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuix")
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:$miuix")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuix")
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuix")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:$miuix")
+    implementation("androidx.compose.ui:ui:1.13.1")
+    implementation("androidx.compose.foundation:foundation:1.13.1")
+    implementation("androidx.compose.runtime:runtime:1.13.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
