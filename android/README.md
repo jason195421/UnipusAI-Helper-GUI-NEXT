@@ -6,7 +6,7 @@
 
 ## 设备要求
 
-- Android 8.0 / API 26 或以上。
+- Android 8.0 / API 26 或以上。Miuix 毛玻璃模糊效果仅在 API 33 或以上启用，较低版本使用纯色导航栏回退。
 - APK 包含 `arm64-v8a` 与 `x86_64` 两种 ABI，不包含 32 位 ARM；`x86_64` 也用于模拟器测试。
 - 系统 WebView 需要支持文档开始脚本和双向消息接口。应用会检查这些能力；出现「浏览器内核不可用」时，先更新设备的 Android System WebView 或当前 WebView 提供程序，再重新打开应用。
 - 登录、课程页面、官方答案接口或配置的 AI 接口需要网络连接。独立运行不等于离线作答。
@@ -33,7 +33,7 @@
 
 界面由 [miuix](https://github.com/miuix-kotlin-multiplatform/miuix) 的 Compose 组件（`top.yukonga.miuix.kmp:miuix-ui`）构建，页面结构为 `Scaffold` + `TopAppBar`（标题与状态副标题）+ `NavigationBar`（四个页签，图标为 `res/drawable/ic_tab_*.xml` 自绘矢量）+ 页面内容；弹窗统一使用 `OverlayDialog`，卡片使用 `Card`，列表行使用 `BasicComponent`。主题颜色在 `ui/Palette.kt` 中按原有的浅色 / 深色配色映射到 miuix 的 `lightColorScheme()` / `darkColorScheme()`。
 
-视觉语言参考 [InstallerX Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)：分组卡片与 `BasicComponent` 行构成设置结构；底部导航使用 `miuix-glass` 的 `GlassNavigationBar`，由 `miuix-blur` 的 `LayerBackdrop` 采样页面内容，设备不支持 RenderEffect 时自动退回纯色；主题由 Miuix `ThemeController` 按种子色和调色板风格生成，可切换动态取色、AMOLED 纯黑与毛玻璃开关。当前没有引入参考项目的模糊状态卡与 OS4 玻璃顶栏封装，顶栏仍是普通 `TopAppBar`。
+视觉语言参考 [InstallerX Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)：分组卡片与 `BasicComponent` 行构成设置结构；底部导航使用 `miuix-glass` 的 `GlassNavigationBar`，由 `miuix-blur` 的 `LayerBackdrop` 采样页面内容。毛玻璃依赖 Android RuntimeShader，仅在 API 33 或以上启用，较低版本自动退回纯色；主题由 Miuix `ThemeController` 按种子色和调色板风格生成，可切换动态取色、AMOLED 纯黑与毛玻璃开关。当前没有引入参考项目的模糊状态卡与 OS4 玻璃顶栏封装，顶栏仍是普通 `TopAppBar`。
 
 Java 侧仍是控制器：`MainActivity` 负责 WebView 内核、Chaquopy 运行时、语音与模型导入，只通过公开方法接收界面动作；`ui/UiBridge.kt` 把控制器状态发布为 Compose 可观察快照，`ui/UnipusApp.kt`、`ui/SettingsPage.kt` 是四个页面的 Compose 实现。浏览器仍是同一份 `BrowserKernel` 的 WebView，用 `AndroidView` 承载，不重建内核。
 
