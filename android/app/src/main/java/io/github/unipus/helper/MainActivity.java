@@ -15,13 +15,14 @@ import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
-import android.view.View;
-import android.view.WindowInsetsController;
+import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import androidx.activity.ComponentActivity;
 import androidx.core.content.FileProvider;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
@@ -79,7 +80,6 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
     private String browserUrl = "";
     private FrameLayout browserHost;
     private BrowserKernel browser;
-    private int canvas;
     private boolean dark;
 
     private final Runnable audioPulse = new Runnable() {
@@ -92,6 +92,7 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         config = readConfig();
         if (savedInstanceState != null) {
             page = savedInstanceState.getString("page", "browser");
@@ -191,22 +192,24 @@ public final class MainActivity extends ComponentActivity implements BrowserKern
         dark = mode.equals("dark") || (mode.equals("system") &&
             (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
         setTheme(dark ? R.style.Theme_UnipusHelper_Dark : R.style.Theme_UnipusHelper);
-        boolean amoled = dark && config.optBoolean("amoled_dark");
-        canvas = Color.parseColor(amoled ? "#000000" : dark ? "#181E28" : "#F4F7FB");
-        getWindow().setStatusBarColor(canvas);
-        getWindow().setNavigationBarColor(canvas);
-        getWindow().getDecorView().setSystemUiVisibility(dark ? 0
-            : View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        if (Build.VERSION.SDK_INT >= 30) {
-            getWindow().getDecorView().post(() -> {
-                WindowInsetsController controller = getWindow().getInsetsController();
-                if (controller != null) {
-                    int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                    controller.setSystemBarsAppearance(dark ? 0 : lightBars, lightBars);
-                }
-            });
+        Window window = getWindow();
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
         }
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(attrs);
+        }
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
+        bars.setAppearanceLightStatusBars(!dark);
+        bars.setAppearanceLightNavigationBars(!dark);
     }
 
     /** Called from the settings page whenever a text field changes. */

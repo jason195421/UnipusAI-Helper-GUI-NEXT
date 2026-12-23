@@ -2,10 +2,11 @@ package io.github.unipus.helper.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,14 +54,17 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
     val modelText = modelLabelText(media, bridge.importProgress)
     var confirmDownload by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MiuixTheme.colorScheme.surface)
-            .verticalScroll(rememberScrollState())
-            .padding(PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 16.dp)),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    Box(Modifier.fillMaxSize().background(MiuixTheme.colorScheme.surface)) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val baseHorizontal = if (maxWidth >= 600.dp) 24.dp else 16.dp
+            val sidePadding = maxOf(baseHorizontal, (maxWidth - ContentMaxWidth) / 2)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(PaddingValues(start = sidePadding, top = 8.dp, end = sidePadding, bottom = 24.dp)),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
         SmallTitle("外观与动效")
         Card(Modifier.fillMaxWidth()) {
             BasicComponent(
@@ -90,34 +94,30 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
             )
             PaddedBlock {
                 Text("主题色", style = MiuixTheme.textStyles.body2)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val accents = listOf("blue" to "蓝", "green" to "绿", "purple" to "紫", "amber" to "琥珀")
-                    accents.forEach { (value, label) ->
-                        TextButton(
-                            text = label,
+                val accents = listOf("blue" to "蓝", "green" to "绿", "purple" to "紫", "amber" to "琥珀")
+                AdaptiveButtonRow(
+                    actions = accents.map { (value, label) ->
+                        UiAction(
+                            label = label,
                             onClick = { controller.setThemeOption("accent_color", value) },
-                            modifier = Modifier.weight(1f),
-                            colors = if (config.optString("accent_color", "blue") == value) {
-                                ButtonDefaults.textButtonColorsPrimary()
-                            } else ButtonDefaults.textButtonColors(),
+                            tone = if (config.optString("accent_color", "blue") == value) ActionTone.Primary else ActionTone.Neutral,
                         )
-                    }
-                }
+                    },
+                    spacing = 6.dp,
+                )
                 Spacer(Modifier.height(6.dp))
                 Text("调色板风格", style = MiuixTheme.textStyles.body2)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val styles = listOf("tonalSpot" to "标准", "neutral" to "中性", "vibrant" to "鲜艳", "expressive" to "表现")
-                    styles.forEach { (value, label) ->
-                        TextButton(
-                            text = label,
+                val styles = listOf("tonalSpot" to "标准", "neutral" to "中性", "vibrant" to "鲜艳", "expressive" to "表现")
+                AdaptiveButtonRow(
+                    actions = styles.map { (value, label) ->
+                        UiAction(
+                            label = label,
                             onClick = { controller.setThemeOption("palette_style", value) },
-                            modifier = Modifier.weight(1f),
-                            colors = if (config.optString("palette_style", "tonalSpot").equals(value, true)) {
-                                ButtonDefaults.textButtonColorsPrimary()
-                            } else ButtonDefaults.textButtonColors(),
+                            tone = if (config.optString("palette_style", "tonalSpot").equals(value, true)) ActionTone.Primary else ActionTone.Neutral,
                         )
-                    }
-                }
+                    },
+                    spacing = 6.dp,
+                )
             }
             BasicComponent(
                 title = "动态取色",
@@ -191,6 +191,7 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
                 Button(
                     onClick = { controller.chooseOfflineVoice() },
                     modifier = Modifier.fillMaxWidth(),
+                    minHeight = 48.dp,
                     colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
                 ) { Text("选择已安装的英语离线语音") }
             }
@@ -202,19 +203,12 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
                 Spacer(Modifier.height(8.dp))
                 NoteText("请在系统文字转语音设置中安装英语离线语音。试听通过扬声器播放；自动录音使用独立合成的 WAV 文件。")
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { controller.openSpeechSettings() },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
-                    ) { Text("打开系统语音设置") }
-                    Button(
-                        onClick = { controller.previewVoice() },
-                        modifier = Modifier.weight(1f),
-                        enabled = speechReady && !audioBusy && !busy,
-                        colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
-                    ) { Text("试听英语") }
-                }
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction("打开系统语音设置", { controller.openSpeechSettings() }, tone = ActionTone.Secondary),
+                        UiAction("试听英语", { controller.previewVoice() }, enabled = speechReady && !audioBusy && !busy, tone = ActionTone.Secondary),
+                    ),
+                )
             }
         }
 
@@ -228,20 +222,22 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
                 val progress = modelProgressValue(media, bridge.importProgress)
                 LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { confirmDownload = true },
-                        modifier = Modifier.weight(1f),
-                        enabled = nativeReady && !audioBusy && !mediaBusy && !modelReady && !busy,
-                        colors = ButtonDefaults.buttonColorsPrimary(),
-                    ) { Text(if (modelReady) "英语识别模型已安装" else "下载英语识别模型") }
-                    Button(
-                        onClick = { controller.chooseModelFile() },
-                        modifier = Modifier.weight(1f),
-                        enabled = !audioBusy && !mediaBusy && !busy,
-                        colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
-                    ) { Text("导入离线模型") }
-                }
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction(
+                            label = if (modelReady) "英语识别模型已安装" else "下载英语识别模型",
+                            onClick = { confirmDownload = true },
+                            enabled = nativeReady && !audioBusy && !mediaBusy && !modelReady && !busy,
+                            tone = ActionTone.Primary,
+                        ),
+                        UiAction(
+                            label = "导入离线模型",
+                            onClick = { controller.chooseModelFile() },
+                            enabled = !audioBusy && !mediaBusy && !busy,
+                            tone = ActionTone.Secondary,
+                        ),
+                    ),
+                )
                 Spacer(Modifier.height(8.dp))
                 NoteText("模型可单独下载或从文件导入。官方源失败后会尝试备用源，所有来源都校验相同 SHA-256；不会仅凭文件名接受模型。")
             }
@@ -251,19 +247,21 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
             PaddedBlock {
                 NoteText(bridge.audioMessage, emphasis = true)
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { controller.cancelAudio() },
-                        modifier = Modifier.weight(1f),
-                        enabled = audioBusy || mediaBusy || speechBusy,
-                        colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
-                    ) { Text("停止试听 / 下载 / 识别") }
-                    Button(
-                        onClick = { controller.refreshSpeech() },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.secondaryContainer),
-                    ) { Text("刷新语音依赖状态") }
-                }
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction(
+                            label = "停止试听 / 下载 / 识别",
+                            onClick = { controller.cancelAudio() },
+                            enabled = audioBusy || mediaBusy || speechBusy,
+                            tone = ActionTone.Secondary,
+                        ),
+                        UiAction(
+                            label = "刷新语音依赖状态",
+                            onClick = { controller.refreshSpeech() },
+                            tone = ActionTone.Secondary,
+                        ),
+                    ),
+                )
             }
         }
 
@@ -280,6 +278,8 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
             minHeight = 52.dp,
             colors = ButtonDefaults.buttonColors(color = MiuixTheme.colorScheme.surfaceVariant),
         ) { Text("重新加载课程浏览器") }
+            }
+        }
     }
 
     OverlayDialog(

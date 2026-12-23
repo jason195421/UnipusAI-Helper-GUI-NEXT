@@ -4,21 +4,40 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.items as listItems
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,11 +45,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
@@ -40,7 +61,6 @@ import io.github.unipus.helper.R
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.BasicComponent
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Checkbox
@@ -131,15 +151,29 @@ private fun UnipusScreen(
     blurEnabled: Boolean,
 ) {
     val backdrop = rememberMiuixBlurBackdrop(blurEnabled)
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val animationsEnabled = bridge.config.optBoolean("animations_enabled", true)
+    val pageStateHolder = rememberSaveableStateHolder()
+    val page = bridge.page
+    val pageContent: @Composable (String) -> Unit = { current ->
+        when (current) {
+            "tasks" -> pageStateHolder.SaveableStateProvider("tasks") { TasksPage(bridge, controller) }
+            "logs" -> pageStateHolder.SaveableStateProvider("logs") { LogsPage(bridge, controller) }
+            "settings" -> pageStateHolder.SaveableStateProvider("settings") { SettingsPage(bridge, controller) }
+            else -> Unit
+        }
+    }
     Box(
         Modifier.fillMaxSize().then(
             if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier
         ),
     ) {
         Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
-                    title = pageTitle(bridge.page),
+                    title = pageTitle(page),
                     subtitle = bridge.subtitle,
                     actions = {
                         if (bridge.busy) {
@@ -154,26 +188,46 @@ private fun UnipusScreen(
                 )
             },
             bottomBar = {
-                Box(Modifier.fillMaxWidth().navigationBarsPadding()) {
-                    GlassNavigationBar(
-                        items = TabLabels.mapIndexed { index, label ->
-                            GlassNavigationItem(
-                                icon = ImageVector.vectorResource(TabIcons[index]),
-                                label = label,
-                                contentDescription = label,
+                if (!imeVisible) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                             )
-                        },
-                        selectedIndex = TabKeys.indexOf(bridge.page).coerceAtLeast(0),
-                        onSelect = { controller.showPage(TabKeys[it]) },
-                        backdrop = backdrop,
-                        style = GlassDefaults.style(bridge.dark),
-                        defaultWindowInsetsPadding = false,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
+                            .padding(top = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        GlassNavigationBar(
+                            items = TabLabels.mapIndexed { index, label ->
+                                GlassNavigationItem(
+                                    icon = ImageVector.vectorResource(TabIcons[index]),
+                                    label = label,
+                                    contentDescription = label,
+                                )
+                            },
+                            selectedIndex = TabKeys.indexOf(page).coerceAtLeast(0),
+                            onSelect = { controller.showPage(TabKeys[it]) },
+                            backdrop = backdrop,
+                            style = GlassDefaults.style(bridge.dark),
+                            defaultWindowInsetsPadding = false,
+                            modifier = Modifier
+                                .widthIn(max = 600.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             },
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .consumeWindowInsets(padding)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                    .imePadding(),
+            ) {
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     AndroidView(
                         factory = {
@@ -182,14 +236,25 @@ private fun UnipusScreen(
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
-                    when (bridge.page) {
-                        "tasks" -> TasksPage(bridge, controller)
-                        "logs" -> LogsPage(bridge, controller)
-                        "settings" -> SettingsPage(bridge, controller)
-                        else -> Unit
+                    if (page != "browser") {
+                        if (animationsEnabled) {
+                            AnimatedContent(
+                                targetState = page,
+                                modifier = Modifier.fillMaxSize(),
+                                transitionSpec = {
+                                    (fadeIn(animationSpec = tween(220)) +
+                                        slideInHorizontally(animationSpec = tween(260)) { width -> width / 12 }) togetherWith
+                                        (fadeOut(animationSpec = tween(160)) +
+                                            slideOutHorizontally(animationSpec = tween(180)) { width -> -width / 16 })
+                                },
+                                label = "page",
+                            ) { current -> pageContent(current) }
+                        } else {
+                            pageContent(page)
+                        }
                     }
                 }
-                if (bridge.page == "browser") BrowserBar(bridge, controller)
+                if (page == "browser") BrowserBar(bridge, controller)
             }
             PageDialogs(bridge, controller)
         }
@@ -207,29 +272,30 @@ private fun pageTitle(page: String): String = when (page) {
 private fun BrowserBar(bridge: UiBridge, controller: MainActivity) {
     var showOptions by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(MiuixTheme.colorScheme.surface)) {
-        val url = bridge.browserUrl
-        if (url.isNotEmpty()) {
-            Text(
-                text = if (url.length > 96) url.take(93) + "…" else url,
-                style = MiuixTheme.textStyles.footnote2,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier
+                .widthIn(max = ContentMaxWidth)
+                .fillMaxWidth()
+                .align(Alignment.CenterHorizontally),
         ) {
-            TextButton(text = "后退", onClick = { controller.goBack() }, modifier = Modifier.weight(1f))
-            TextButton(text = "前进", onClick = { controller.goForward() }, modifier = Modifier.weight(1f))
-            TextButton(text = "更多", onClick = { showOptions = true }, modifier = Modifier.weight(1f))
-            TextButton(
-                text = "登录完成",
-                onClick = { controller.markReady() },
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.textButtonColorsPrimary(),
+            val url = bridge.browserUrl
+            if (url.isNotEmpty()) {
+                Text(
+                    text = if (url.length > 96) url.take(93) + "…" else url,
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+            AdaptiveButtonRow(
+                actions = listOf(
+                    UiAction("后退", { controller.goBack() }),
+                    UiAction("前进", { controller.goForward() }),
+                    UiAction("更多", { showOptions = true }),
+                    UiAction("登录完成", { controller.markReady() }, tone = ActionTone.Primary),
+                ),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
     }
@@ -336,12 +402,16 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
         visible.add(task)
     }
     PageBackground {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val sidePadding = maxOf(16.dp, (maxWidth - TaskGridMaxWidth) / 2)
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 340.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = sidePadding, top = 8.dp, end = sidePadding, bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 14.dp)) {
                     Text(
                         text = "全部 " + tasks.length() + "   ·   已完成 " + done + "   ·   已选 " + selectedCount,
@@ -354,21 +424,20 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                     )
                 }
             }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { controller.scanCourses() },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColorsPrimary(),
-                    ) { Text("扫描课程") }
-                    Button(onClick = { controller.quickProcess() }, modifier = Modifier.weight(1f)) { Text("处理当前页") }
-                    Button(
-                        onClick = { if (busy) controller.requestStop() else controller.startRun() },
-                        modifier = Modifier.weight(1f),
-                    ) { Text(if (busy) "停止" else "开始处理") }
-                }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction("扫描课程", { controller.scanCourses() }, tone = ActionTone.Secondary),
+                        UiAction("处理当前页", { controller.quickProcess() }, tone = ActionTone.Secondary),
+                        UiAction(
+                            label = if (busy) "停止" else "开始处理",
+                            onClick = { if (busy) controller.requestStop() else controller.startRun() },
+                            tone = ActionTone.Primary,
+                        ),
+                    ),
+                )
             }
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
                     TextField(
                         value = query,
@@ -391,7 +460,7 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                     )
                 }
             }
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 StudyPanel(
                     state = state, controller = controller, busy = busy,
                     minutes = minutes, onMinutesChange = { minutes = it },
@@ -399,7 +468,7 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                     muteMedia = muteMedia, onMuteMediaChange = { muteMedia = it },
                 )
             }
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 TabRow(
                     tabs = FilterLabels,
                     selectedTabIndex = FilterKeys.indexOf(filter).coerceAtLeast(0),
@@ -407,22 +476,16 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { controller.selectMode("pending") },
-                        modifier = Modifier.weight(1f),
-                        enabled = !busy,
-                    ) { Text("选择未完成必修") }
-                    Button(
-                        onClick = { controller.selectMode("none") },
-                        modifier = Modifier.weight(1f),
-                        enabled = !busy,
-                    ) { Text("清空选择") }
-                }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction("选择未完成必修", { controller.selectMode("pending") }, enabled = !busy),
+                        UiAction("清空选择", { controller.selectMode("none") }, enabled = !busy),
+                    ),
+                )
             }
             if (!ready) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
                         text = "请先在课程浏览器完成登录，再点击「登录完成」。",
                         style = MiuixTheme.textStyles.footnote2,
@@ -430,11 +493,11 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                     )
                 }
             }
-            items(items = visible, key = { it.optString("id") }) { task ->
+            gridItems(items = visible, key = { it.optString("id") }) { task ->
                 TaskCard(task, busy, controller)
             }
             if (visible.isEmpty()) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
                         Text(
                             text = if (tasks.length() == 0) "尚未扫描课程任务" else "没有匹配的任务",
@@ -443,6 +506,7 @@ private fun TasksPage(bridge: UiBridge, controller: MainActivity) {
                         )
                     }
                 }
+            }
             }
         }
     }
@@ -511,50 +575,30 @@ private fun StudyPanel(
         }
         Spacer(Modifier.height(8.dp))
         if (running) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { controller.pauseStudy(!paused) },
-                    modifier = Modifier.weight(1f),
-                    enabled = !submitting,
-                ) { Text(if (paused) "继续计时" else "暂停计时") }
-                Button(
-                    onClick = { controller.skipStudySegment() },
-                    modifier = Modifier.weight(1f),
-                    enabled = !submitting,
-                ) { Text("跳过本段") }
-            }
+            AdaptiveButtonRow(
+                actions = listOf(
+                    UiAction(if (paused) "继续计时" else "暂停计时", { controller.pauseStudy(!paused) }, enabled = !submitting),
+                    UiAction("跳过本段", { controller.skipStudySegment() }, enabled = !submitting),
+                ),
+            )
         } else if (available) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { controller.resumeStudy() },
-                    modifier = Modifier.weight(1f),
-                    enabled = canResume && !busy,
-                    colors = ButtonDefaults.buttonColorsPrimary(),
-                ) { Text("继续上次进度") }
-                Button(
-                    onClick = { controller.clearStudyPlan() },
-                    modifier = Modifier.weight(1f),
-                    enabled = !busy,
-                ) { Text("清除进度") }
-            }
+            AdaptiveButtonRow(
+                actions = listOf(
+                    UiAction("继续上次进度", { controller.resumeStudy() }, enabled = canResume && !busy, tone = ActionTone.Primary),
+                    UiAction("清除进度", { controller.clearStudyPlan() }, enabled = !busy),
+                ),
+            )
             if (study.optBoolean("pendingSubmit")) {
                 Spacer(Modifier.height(4.dp))
                 Text("上次进度有内容待作答提交，继续后会先完成提交。", style = MiuixTheme.textStyles.footnote2)
             }
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { if (parsed != null) controller.startStudy(parsed, autoSubmit, muteMedia) },
-                    modifier = Modifier.weight(1f),
-                    enabled = validMinutes && !busy,
-                    colors = ButtonDefaults.buttonColorsPrimary(),
-                ) { Text("开始计时") }
-                Button(
-                    onClick = { if (parsed != null) controller.startCurrentStudy(parsed, autoSubmit, muteMedia) },
-                    modifier = Modifier.weight(1f),
-                    enabled = validMinutes && !busy,
-                ) { Text("仅挂当前页") }
-            }
+            AdaptiveButtonRow(
+                actions = listOf(
+                    UiAction("开始计时", { if (parsed != null) controller.startStudy(parsed, autoSubmit, muteMedia) }, enabled = validMinutes && !busy, tone = ActionTone.Primary),
+                    UiAction("仅挂当前页", { if (parsed != null) controller.startCurrentStudy(parsed, autoSubmit, muteMedia) }, enabled = validMinutes && !busy),
+                ),
+            )
         }
     }
 }
@@ -615,8 +659,10 @@ private fun LogsPage(bridge: UiBridge, controller: MainActivity) {
         if (visible.isNotEmpty()) listState.animateScrollToItem(visible.size - 1)
     }
     PageBackground {
-        Column(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val sidePadding = maxOf(16.dp, (maxWidth - ContentMaxWidth) / 2)
+            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = sidePadding, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextField(
                     value = query,
@@ -626,23 +672,18 @@ private fun LogsPage(bridge: UiBridge, controller: MainActivity) {
                     useLabelAsPlaceholder = true,
                     singleLine = true,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        text = "复制日志",
-                        onClick = { controller.copyLogs() },
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        text = "分享 / 导出",
-                        onClick = { controller.exportLogs() },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                AdaptiveButtonRow(
+                    actions = listOf(
+                        UiAction("复制日志", { controller.copyLogs() }),
+                        UiAction("分享 / 导出", { controller.exportLogs() }),
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 state = listState,
-                contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 16.dp),
+                contentPadding = PaddingValues(start = sidePadding, top = 4.dp, end = sidePadding, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (visible.isEmpty()) {
@@ -656,7 +697,7 @@ private fun LogsPage(bridge: UiBridge, controller: MainActivity) {
                         }
                     }
                 }
-                items(items = visible, key = { (index, _) -> "log-" + index }) { (index, entry) ->
+                listItems(items = visible, key = { (index, _) -> "log-" + index }) { (index, entry) ->
                     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                         Text(
                             text = entry.optString("time") + " · " + entry.optString("level", "info"),
@@ -670,6 +711,7 @@ private fun LogsPage(bridge: UiBridge, controller: MainActivity) {
                         }
                     }
                 }
+            }
             }
         }
     }
