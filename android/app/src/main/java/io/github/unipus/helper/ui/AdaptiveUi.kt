@@ -21,6 +21,10 @@ internal val ContentMaxWidth = 760.dp
 /** Maximum width of the adaptive task grid on large screens. */
 internal val TaskGridMaxWidth = 960.dp
 
+/** Horizontal padding that centers a column of [contentMaxWidth] on wide screens. */
+internal fun contentSidePadding(maxWidth: Dp, contentMaxWidth: Dp, base: Dp = 16.dp): Dp =
+    maxOf(base, (maxWidth - contentMaxWidth) / 2)
+
 internal enum class ActionTone { Primary, Secondary, Neutral }
 
 internal data class UiAction(
@@ -46,17 +50,24 @@ internal fun AdaptiveButtonRow(
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val textSize = 15.0 * fontScale
-        val estimatedWidth = actions.sumOf { action ->
-            estimateLabelWidthDp(action.label, textSize) + ButtonHorizontalChromeDp
-        } + spacing.value * (actions.size - 1)
-        val stacked = estimatedWidth > maxWidth.value + 0.5f
+        // Width each button needs to keep its label on a single line.
+        val requiredWidths = actions.map { action ->
+            maxOf(estimateLabelWidthDp(action.label, textSize) + ButtonHorizontalChromeDp, ButtonMinWidthDp)
+        }
+        val totalGaps = spacing.value * (actions.size - 1)
+        val totalWidth = requiredWidths.sum() + totalGaps
+        val stacked = totalWidth > maxWidth.value + 0.5f
         if (stacked) {
             Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
                 actions.forEach { action -> ActionButton(action, Modifier.fillMaxWidth()) }
             }
         } else {
+            // Distribute the available width in proportion to each label's need so a longer
+            // label (e.g. "登录完成" next to "后退/前进/更多") never gets squeezed into wrapping.
             Row(horizontalArrangement = Arrangement.spacedBy(spacing)) {
-                actions.forEach { action -> ActionButton(action, Modifier.weight(1f)) }
+                actions.forEachIndexed { index, action ->
+                    ActionButton(action, Modifier.weight(requiredWidths[index].toFloat()))
+                }
             }
         }
     }
@@ -89,6 +100,8 @@ private fun ActionButton(action: UiAction, modifier: Modifier) {
 }
 
 private const val ButtonHorizontalChromeDp = 38.0
+
+private const val ButtonMinWidthDp = 58.0
 
 /** Rough width of a button label in dp at the given text size (CJK = 1em, Latin narrower). */
 private fun estimateLabelWidthDp(label: String, textSizeDp: Double): Double {

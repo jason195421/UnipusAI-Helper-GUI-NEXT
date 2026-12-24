@@ -172,20 +172,27 @@ private fun UnipusScreen(
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                TopAppBar(
-                    title = pageTitle(page),
-                    subtitle = bridge.subtitle,
-                    actions = {
-                        if (bridge.busy) {
-                            TextButton(
-                                text = if (bridge.snapshot.optBoolean("busy")) "停止当前任务" else "停止语音操作",
-                                onClick = { controller.requestStop() },
-                                colors = ButtonDefaults.textButtonColorsPrimary(),
-                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            )
-                        }
-                    },
-                )
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val contentMax = if (page == "tasks") TaskGridMaxWidth else ContentMaxWidth
+                    val base = if (page == "settings" && maxWidth >= 600.dp) 24.dp else 16.dp
+                    val horizontal = contentSidePadding(maxWidth, contentMax, base)
+                    TopAppBar(
+                        title = pageTitle(page),
+                        subtitle = bridge.subtitle,
+                        titlePadding = horizontal,
+                        actionIconPadding = horizontal,
+                        actions = {
+                            if (bridge.busy) {
+                                TextButton(
+                                    text = if (bridge.snapshot.optBoolean("busy")) "停止当前任务" else "停止语音操作",
+                                    onClick = { controller.requestStop() },
+                                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        },
+                    )
+                }
             },
             bottomBar = {
                 if (!imeVisible) {
@@ -295,7 +302,7 @@ private fun BrowserBar(bridge: UiBridge, controller: MainActivity) {
                     UiAction("更多", { showOptions = true }),
                     UiAction("登录完成", { controller.markReady() }, tone = ActionTone.Primary),
                 ),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
     }

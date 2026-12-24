@@ -80,7 +80,20 @@ fun SettingsPage(bridge: UiBridge, controller: MainActivity) {
             BasicComponent(
                 title = "跟随系统",
                 summary = "由系统的深色模式设置决定界面外观",
-                onClick = { controller.setThemeMode("system") },
+                endActions = {
+                    Switch(
+                        checked = config.optString("theme_mode", "system") == "system",
+                        onCheckedChange = { enabled ->
+                            controller.setThemeMode(
+                                when {
+                                    enabled -> "system"
+                                    bridge.dark -> "dark"
+                                    else -> "light"
+                                }
+                            )
+                        },
+                    )
+                },
             )
             BasicComponent(
                 title = "界面动画",
