@@ -1,0 +1,13 @@
+[package]
+name = "unipus-prompt"
+description = "面向各题型的提示词模板与模型回复 JSON 解析"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unipus-core = { path = "../unipus-core" }
+serde_json.workspace = true
+regex.workspace = true

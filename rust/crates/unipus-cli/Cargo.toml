@@ -1,0 +1,22 @@
+[package]
+name = "unipus-cli"
+description = "命令行入口"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unipus-core = { path = "../unipus-core" }
+unipus-browser = { path = "../unipus-browser" }
+unipus-strategies = { path = "../unipus-strategies" }
+unipus-llm = { path = "../unipus-llm" }
+unipus-bot = { path = "../unipus-bot" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+url.workspace = true

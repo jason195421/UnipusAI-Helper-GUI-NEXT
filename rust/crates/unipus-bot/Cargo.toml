@@ -1,0 +1,33 @@
+[package]
+name = "unipus-bot"
+description = "任务调度器：登录、课程/单元遍历、任务筛选与断点续跑"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unipus-core = { path = "../unipus-core" }
+unipus-browser = { path = "../unipus-browser" }
+unipus-strategies = { path = "../unipus-strategies" }
+unipus-llm = { path = "../unipus-llm" }
+unipus-prompt = { path = "../unipus-prompt" }
+base64.workspace = true
+tungstenite.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+percent-encoding.workspace = true
+url.workspace = true

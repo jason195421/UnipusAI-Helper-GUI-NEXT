@@ -2,7 +2,7 @@
 
 版本来源按顺序尝试：
 1. GitHub Releases API 的最新 Release 标签（今后发布 Release 后无需改结构）；
-2. 回退到 `main` 分支 `UnipusAI_Helper.py` 中的 `APP_VERSION`（当前分发方式）。
+2. 回退到 `main` 分支 `unipus_helper/version.py` 中的 `APP_VERSION`。
 """
 
 from __future__ import annotations
@@ -12,10 +12,10 @@ import re
 import threading
 import urllib.request
 
-GITHUB_REPO = "YSJohnson/UnipusAI-Helper"
+GITHUB_REPO = "jason195421/UnipusAI-Helper-GUI-NEXT"
 REPO_URL = "https://github.com/" + GITHUB_REPO
 RELEASES_API_URL = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
-MAIN_RAW_URL = "https://raw.githubusercontent.com/" + GITHUB_REPO + "/main/UnipusAI_Helper.py"
+MAIN_RAW_URL = "https://raw.githubusercontent.com/" + GITHUB_REPO + "/main/unipus_helper/version.py"
 
 DEFAULT_TIMEOUT = 5.0
 UNAVAILABLE_MESSAGE = "检查更新暂时不可用"
@@ -59,7 +59,7 @@ def normalize_version(value):
 
 
 def extract_app_version(source):
-    """从 UnipusAI_Helper.py 源码中提取 APP_VERSION。"""
+    """从应用版本源文件中提取 APP_VERSION。"""
     match = _VERSION_RE.search(str(source or ""))
     return match.group(1).strip() if match else ""
 

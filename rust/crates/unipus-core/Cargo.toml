@@ -1,0 +1,17 @@
+[package]
+name = "unipus-core"
+description = "UnipusAI Helper 核心领域模型：配置、题目、文本工具、加密与存储"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+regex.workspace = true
+thiserror.workspace = true
+once_cell.workspace = true
+dirs.workspace = true
+aes.workspace = true

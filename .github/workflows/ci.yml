@@ -17,6 +17,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust-workspace:
+    name: Rust workspace checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Use the default Cargo registry in CI
+        run: rm -f rust/.cargo/config.toml
+
+      - name: Install native TLS build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> rust/target
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run Rust workspace tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace --locked
+
+      - name: Build Rust release binaries
+        run: cargo build --manifest-path rust/Cargo.toml --workspace --release --locked
+
+      - name: Smoke-test Rust CLI help
+        run: cargo run --manifest-path rust/Cargo.toml -p unipus-cli --release --locked -- --help
+
+      - name: Run Rust Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked
+
   offline-checks:
     name: Offline Lint & Unit Tests
     runs-on: ubuntu-latest

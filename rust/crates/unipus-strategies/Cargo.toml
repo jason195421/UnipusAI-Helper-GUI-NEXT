@@ -1,0 +1,20 @@
+[package]
+name = "unipus-strategies"
+description = "题型解析策略与答案执行策略"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fancy-regex.workspace = true
+unipus-core = { path = "../unipus-core" }
+unipus-browser = { path = "../unipus-browser" }
+serde_json.workspace = true
+serde.workspace = true
+tracing.workspace = true
+regex.workspace = true
+rand.workspace = true
+once_cell.workspace = true

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import unittest
+from pathlib import Path
 
 from unipus_helper import update_check
 
@@ -70,6 +72,29 @@ class VersionCompareTests(unittest.TestCase):
 
 
 class UpdateCheckTests(unittest.TestCase):
+    def test_upgrade_repository_points_to_gui_next(self):
+        self.assertEqual(update_check.GITHUB_REPO, "jason195421/UnipusAI-Helper-GUI-NEXT")
+        self.assertEqual(
+            update_check.RELEASES_API_URL,
+            "https://api.github.com/repos/jason195421/UnipusAI-Helper-GUI-NEXT/releases/latest",
+        )
+        self.assertEqual(
+            update_check.MAIN_RAW_URL,
+            "https://raw.githubusercontent.com/jason195421/UnipusAI-Helper-GUI-NEXT/main/unipus_helper/version.py",
+        )
+
+    def test_raw_fallback_reads_the_current_application_version_source(self):
+        source_path = Path(__file__).resolve().parents[1] / "unipus_helper" / "version.py"
+        current_version = update_check.extract_app_version(source_path.read_text(encoding="utf-8"))
+        self.assertTrue(current_version)
+
+        cargo_manifest = source_path.parents[1] / "rust" / "Cargo.toml"
+        manifest_text = cargo_manifest.read_text(encoding="utf-8")
+        package_section = manifest_text.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
+        match = re.search(r'^version\s*=\s*"([^"]+)"', package_section, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), current_version)
+
     def test_new_version_detected_from_releases(self):
         opener = FakeOpener([{"tag_name": "v3.9.21"}])
         logger = RecordingLogger()

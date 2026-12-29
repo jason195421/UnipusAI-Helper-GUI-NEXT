@@ -1,0 +1,10 @@
+# 国内加速镜像（中科大 USTC）。如需改回官方源，删除本文件即可。
+# 备选：华为云 sparse+https://mirrors.huaweicloud.com/crates.io-index/
+[source.crates-io]
+replace-with = "ustc-sparse"
+
+[source.ustc-sparse]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+
+[net]
+git-fetch-with-cli = true

@@ -40,7 +40,7 @@
 
 #define MyAppName "UnipusAI-Helper"
 #define MyAppPublisher "UnipusAI-Helper Contributors"
-#define MyAppURL "https://github.com/jason195421/UnipusAI-Helper/"
+#define MyAppURL "https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT/"
 
 [Setup]
 AppId={#AppId}

@@ -85,7 +85,7 @@ UnipusAI-Helper/
 
 **方式一：下载安装包（推荐，无需 Python 环境）**
 
-前往 [Releases](https://github.com/jason195421/UnipusAI-Helper/releases) 下载对应版本：
+前往 [Releases](https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT/releases) 下载对应版本：
 
 - Windows：`UnipusAI-Helper-Setup-<版本>-win-x64-<mode>.exe`（安装到 `%LOCALAPPDATA%\UnipusAI-Helper`，
   带开始菜单/桌面快捷方式），或 `UnipusAI-Helper-<版本>-win-x64-<mode>.zip` 便携解压即用。两种产物分别构建和发布。
@@ -97,8 +97,8 @@ UnipusAI-Helper/
 **方式二：从源码运行**
 
 ```powershell
-git clone https://github.com/jason195421/UnipusAI-Helper.git
-cd UnipusAI-Helper
+git clone https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT.git
+cd UnipusAI-Helper-GUI-NEXT
 py -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\python.exe UnipusAI_Helper.py
@@ -109,6 +109,26 @@ py -m venv .venv
 ```powershell
 .venv\Scripts\python.exe UnipusAI_Helper.py --skip-check
 ```
+
+### Rust 命令行版
+
+Rust workspace 位于 `rust/`。在仓库根目录可用以下命令查看课程任务或运行批处理：
+
+```powershell
+cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- tasks
+cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- tasks https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID
+cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- batch https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID --current-unit-only
+cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- probe-api
+cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- fetch-models
+```
+
+省略 URL 时，登录后可在浏览器中手动打开课程目录或题目页，再回到终端按 Enter。
+`tasks` 只扫描和显示任务，`batch` 会依次打开任务并尝试作答。只有平台确认提交后才计入完成，
+未确认的页面会显示为“待确认”并使批处理返回失败状态。Rust 版已接入普通录音、朗读、词汇跟读、角色扮演，
+并支持新版 ipublish 的常见题组、题组范围校验和逐组提交。文件上传、AI 口语练习等尚未迁移的交互题组会保留任务状态并报告未完成。
+My Voice 文字题会自动生成并上传答案 PDF，上传完成前不会提交。Rust CLI 读取 `config.json` 中的 `skip_record_mode`，支持关闭、仅跳过跟读与朗读、跳过全部录音题。新版 ipublish 录音与部分特殊题组尚未在真实课程页验证。
+`probe-api` 会检测配置里的 OpenAI 兼容 API，先查询 `/models`，必要时使用最小聊天请求回退，并提示鉴权、地区、模型名或网络错误。`fetch-models` 会列出该 API 提供的模型名称。
+Rust 已迁移范围与待处理边界见 [迁移进度](rust/docs/migration-status.md)。
 
 ### Android（手机独立运行）
 
@@ -668,7 +688,7 @@ Windows 端除了配置编辑器多一个最小化按钮，其余行为与 v3.9.
 
 ## Star⭐ 对你有帮助欢迎点个Star
 
-[![Star History Chart](https://api.star-history.com/svg?repos=jason195421/UnipusAI-Helper&type=Date)](https://www.star-history.com/#jason195421/UnipusAI-Helper&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=jason195421/UnipusAI-Helper-GUI-NEXT&type=Date)](https://www.star-history.com/#jason195421/UnipusAI-Helper-GUI-NEXT&Date)
 
 ---
 
