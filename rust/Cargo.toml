@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-# 与 Python 桌面版的 unipus_helper/version.py 保持一致。
+# 与桌面版 unipus_helper/version.py 保持一致。
 version = "3.9.31"
 edition = "2021"
 rust-version = "1.80"

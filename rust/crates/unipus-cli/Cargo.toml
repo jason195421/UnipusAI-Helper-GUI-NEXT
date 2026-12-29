@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "unipus"
+path = "src/main.rs"
+
 [dependencies]
 unipus-core = { path = "../unipus-core" }
 unipus-browser = { path = "../unipus-browser" }

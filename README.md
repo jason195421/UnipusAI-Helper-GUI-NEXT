@@ -26,7 +26,7 @@
 - **任务筛选**：默认选择未完成必修，支持搜索、状态筛选和排除不计分任务。
 - **断点续跑**：完成一项自动取消勾选，停止后保留剩余选择，方便继续处理。
 - **桌面工作台**：集中查看课程进度、任务列表和运行日志，内置「设置」页可随时修改配置。
-- **学习时长模式**：支持课程任务批量计时和仅计时当前题页；两种模式都能选择挂满后自动作答并提交，详情见「Python 桌面版」。
+- **学习时长模式**：支持课程任务批量计时和仅计时当前题页；两种模式都能选择挂满后自动作答并提交，详情见「桌面版」。
 - **限时自主口语**：识别题目给出的录音时长上限（不把准备时长误认作录音上限），由 AI 判断应朗读/跟读材料还是自主作答；自主回答稿按语速折算并控制在录音上限内，低分自动复核并重新生成；TTS 关闭时跳过需合成的题，缺样音或原文时不再朗读题干。
 - **讨论板发帖**：完善异步评论框识别、评论数校验与发布确认，页面已变化或已发布时跳过重复发帖，避免误标完成。
 - **提交限流保护**：识别平台提交频率限制（600001/600002），暂停批量任务并保留当前勾选、暂不回读目录进度，任务行以错误色标出「提交限流」状态，避免持续触发限流。
@@ -36,7 +36,7 @@
 - **内置 FFmpeg**：语音识别所需的 `ffmpeg` / `ffprobe` 随程序打包，启动时自动加入 PATH，无需联网下载或手工安装。
 - **双版本构建**：桌面平台提供 **release**（纯 GUI、无终端窗口）与 **debug**（保留控制台输出便于排错）两种构建，由 `UNIPUS_BUILD_MODE` 一键切换；release 版启动时自动把标准输出/错误重定向到日志文件，致命错误改为系统弹窗。
 - **安装包发布**：Windows 分开构建 Inno Setup 安装版与便携版；便携 ZIP 使用最高 Deflate 压缩，PyInstaller 可执行文件使用经 SHA-256 校验的 UPX 压缩；macOS 用 `hdiutil` 生成 `.dmg`（release 为可拖入「应用程序」的 `.app`，debug 附带 `Run-Debug.command`）。
-- **双平台自动构建**：`.github/workflows/build-windows.yml` 将 Windows payload、便携版与安装版分开为独立 job；`build-macos.yml` 在 `macos-15`（arm64）/ `macos-15-intel`（x64）上按 debug × release 矩阵构建，打 `v*` 标签时发布到 GitHub Release。macOS 配置与日志写入 `~/Library/Application Support/UnipusAI-Helper/`，保持应用包只读。
+- **双平台自动构建**：`.github/workflows/build-windows.yml` 编译 Rust CLI 并将其随 Windows 桌面包交付，Windows payload、便携版与安装版分为独立 job；`build-macos.yml` 在 `macos-15`（arm64）/ `macos-15-intel`（x64）上按 debug × release 矩阵构建，打 `v*` 标签时发布到 GitHub Release。macOS 配置与日志写入 `~/Library/Application Support/UnipusAI-Helper/`，保持应用包只读。
 - **Android 独立版（开发验证中）**：原生触屏界面与内置 WebView 在手机上运行，嵌入 Python 复用任务处理逻辑，支持深色模式和动画开关；已接入系统离线英语 TTS、WebAudio 录音注入和 whisper.cpp / FFmpeg 本地转写，模型单独下载。任务页新增搜索、计分筛选、学习时长与进度续跑，日志可筛选 / 复制 / 分享，浏览器支持前进与重载；界面参考 InstallerX Revived 引入 Miuix 新版动态取色与玻璃模糊导航，构建支持可选签名 release APK。构建、安装、语音依赖与验证边界见 [安卓说明](android/README.md)；当前不宣称已完成真机或真实课程验证。
 
 上面的桌面浏览器、Whisper、FFmpeg 与自动录音能力不全部适用于安卓；安卓版的支持范围以 [安卓说明](android/README.md#当前功能与限制) 为准。
@@ -112,14 +112,14 @@ py -m venv .venv
 
 ### Rust 命令行版
 
-Rust workspace 位于 `rust/`。在仓库根目录可用以下命令查看课程任务或运行批处理：
+Rust workspace 位于 `rust/`。Windows PowerShell 使用 MSVC 工具链时，先运行一次 `rustup toolchain install stable-x86_64-pc-windows-msvc`，再在仓库根目录执行：
 
 ```powershell
-cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- tasks
-cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- tasks https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID
-cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- batch https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID --current-unit-only
-cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- probe-api
-cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- fetch-models
+cargo +stable-x86_64-pc-windows-msvc run --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc -- tasks
+cargo +stable-x86_64-pc-windows-msvc run --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc -- tasks https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID
+cargo +stable-x86_64-pc-windows-msvc run --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc -- batch https://ucloud.unipus.cn/app/cmgt/resource-detail/课程资源ID --current-unit-only
+cargo +stable-x86_64-pc-windows-msvc run --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc -- probe-api
+cargo +stable-x86_64-pc-windows-msvc run --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc -- fetch-models
 ```
 
 省略 URL 时，登录后可在浏览器中手动打开课程目录或题目页，再回到终端按 Enter。
@@ -129,6 +129,14 @@ cargo run --manifest-path rust/Cargo.toml -p unipus-cli -- fetch-models
 My Voice 文字题会自动生成并上传答案 PDF，上传完成前不会提交。Rust CLI 读取 `config.json` 中的 `skip_record_mode`，支持关闭、仅跳过跟读与朗读、跳过全部录音题。新版 ipublish 录音与部分特殊题组尚未在真实课程页验证。
 `probe-api` 会检测配置里的 OpenAI 兼容 API，先查询 `/models`，必要时使用最小聊天请求回退，并提示鉴权、地区、模型名或网络错误。`fetch-models` 会列出该 API 提供的模型名称。
 Rust 已迁移范围与待处理边界见 [迁移进度](rust/docs/migration-status.md)。
+
+Windows 桌面包的 workflow 会编译并附带 Rust CLI。手动准备 Windows 桌面打包时，先安装 Rust stable 和 MSVC C++ Build Tools，再运行：
+
+```powershell
+cargo +stable-x86_64-pc-windows-msvc build --manifest-path rust/Cargo.toml -p unipus-cli --target x86_64-pc-windows-msvc --release --locked
+```
+
+生成的 `unipus.exe` 会由 PyInstaller spec 收进桌面包的 `rust/` 目录，可从安装目录运行 `rust\unipus.exe --help`。桌面工作台目前仍使用现有 Python 桥接，Rust CLI 尚未接管界面任务调用。
 
 ### Android（手机独立运行）
 
@@ -252,9 +260,9 @@ Windows 桌面版默认使用原 Qt Quick / QML 界面。LayUI-WPF 界面作为 
 
 ![Task Processing](docs/images/3.png)
 
-## Python 桌面版
+## 桌面版
 
-Windows Beta 界面使用 LayUI-WPF 内置按钮、输入框、数值输入、下拉框、复选框、开关、分组面板、数据表格和进度条呈现工作台、课程任务、运行日志和设置页。侧栏底部提供“关于项目”弹窗，显示版本、技术栈、仓库地址和许可证信息。界面采用深灰导航栏、青绿色选中态和浅色内容区；Python 后台继续负责课程处理与浏览器控制。设置页提供账号、模型、语音、浏览器和任务偏好配置，也可以关闭 Beta 开关回到 Qt Quick。
+Windows Beta 界面使用 LayUI-WPF 内置按钮、输入框、数值输入、下拉框、复选框、开关、分组面板、数据表格和进度条呈现工作台、课程任务、运行日志和设置页。侧栏底部提供“关于项目”弹窗，显示版本、技术栈、仓库地址和许可证信息。界面采用深灰导航栏、青绿色选中态和浅色内容区；当前桌面工作台继续使用现有后台与浏览器桥接。Windows 构建会编译并随桌面包附带 Rust CLI，后台功能仍在逐步迁移。设置页提供账号、模型、语音、浏览器和任务偏好配置，也可以关闭 Beta 开关回到 Qt Quick。
 
 Windows 界面开关只影响 Windows。macOS 继续使用 Qt Quick。
 

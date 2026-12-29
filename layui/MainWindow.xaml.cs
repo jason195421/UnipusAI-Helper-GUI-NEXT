@@ -507,7 +507,7 @@ public partial class MainWindow : Window
         });
         var titleText = new StackPanel { Margin = new Thickness(12, 0, 0, 0) };
         titleText.Children.Add(new TextBlock { Text = "UnipusAI-Helper", FontSize = 21, FontWeight = FontWeights.SemiBold, Foreground = BrushOf("TextPrimary") });
-        titleText.Children.Add(Body("Python 桌面版 · LayUI-WPF Beta", 13));
+        titleText.Children.Add(Body("桌面版 · LayUI-WPF Beta", 13));
         title.Children.Add(titleText);
         content.Children.Add(title);
         content.Children.Add(AboutRow("版本", version));

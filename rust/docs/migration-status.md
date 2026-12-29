@@ -1,6 +1,6 @@
 # Rust 迁移进度
 
-更新于 2026-12-28。
+更新于 2026-12-29。
 
 Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登录、课程任务扫描、批处理、配置查看与编辑、版本检查、API 连通性检测和模型列表获取。桌面界面仍由现有 QML / WPF 程序承载。
 
@@ -21,6 +21,11 @@ Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登
 | `unipus_helper/browser.py` | `unipus-browser` | 浏览器启动、CDP 驱动和测试假驱动 |
 | `unipus_helper/native_ui.py` 的 API 检测逻辑 | `unipus-llm::api_probe` | `/models` 探测、聊天回退、模型列表和错误说明 |
 
+## 桌面接入与 Python 清理边界
+
+- 桌面启动入口、QML / WPF 桥接以及课程控制器目前仍直接导入迁移表中的 Python 模块。现阶段删除这些模块会导致桌面启动或任务处理失败，因此保留兼容实现，等桌面调用切换到 Rust 后再逐项删除。
+- Windows workflow 现会编译 Rust CLI，并将 `unipus.exe` 放入桌面包的 `rust/` 目录。当前桌面工作台尚未通过该可执行文件运行任务，这一步只完成 Windows 编译和随包交付。
+
 ## 仍在 Python / Kotlin 的部分
 
 - Qt Quick / QML 的桌面启动器和 QObject 桥接仍使用 Python。LayUI-WPF 后端仍使用 C# 与 Python 桥接。
@@ -36,4 +41,4 @@ Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登
 - Rust release workspace 构建成功，CLI 帮助命令可运行。
 - Python 测试通过 320 项，含一条既有的非法转义 `SyntaxWarning`。
 - Git `origin` 指向 `https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT.git`，`upstream` 保留 `https://github.com/YSJohnson/UnipusAI-Helper.git`。
-- 新增的 GitHub Actions Rust job 已写入 workflow。本地工作区尚未推送，因此未验证 GitHub 上的实际 workflow 运行结果。
+- Windows Rust CLI 编译与桌面包交付 workflow 尚待 GitHub Actions 实际运行验证。

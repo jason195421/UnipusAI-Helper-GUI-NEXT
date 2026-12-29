@@ -105,6 +105,15 @@ def assemble_payload(mode):
     payload = payload_path(mode)
     if not payload.exists():
         raise SystemExit("[build] ERROR: PyInstaller output not found: " + str(payload))
+    if sys.platform == "win32" and is_ondir(payload):
+        rust_cli = ROOT / "rust" / "target" / "x86_64-pc-windows-msvc" / "release" / "unipus.exe"
+        bundled_cli = payload / "rust" / "unipus.exe"
+        if rust_cli.is_file():
+            bundled_cli.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rust_cli, bundled_cli)
+            log("bundled Rust CLI: " + str(bundled_cli))
+        elif not bundled_cli.is_file():
+            raise SystemExit("[build] ERROR: Rust CLI missing; build it or download the Windows Rust CLI artifact first")
     # Only Windows keeps config.json / logs next to the exe. On macOS paths.py
     # stores them under ~/Library/Application Support/UnipusAI-Helper.
     if sys.platform == "win32" and is_ondir(payload):
@@ -142,6 +151,8 @@ def verify_payload(mode, payload):
             problems.append("missing config.json template")
         if sys.platform == "win32" and not list(payload.rglob("UnipusAI-Helper.UI.exe")):
             problems.append("missing bundled LayUI-WPF desktop UI")
+        if sys.platform == "win32" and not (payload / "rust" / "unipus.exe").is_file():
+            problems.append("missing bundled Rust CLI (rust/unipus.exe)")
     # 内置 Whisper 权重必须随 payload 发布（首次语音识别零联网）。
     if not list(payload.rglob("whisper_models/base.pt")):
         problems.append("missing bundled whisper_models/base.pt")
