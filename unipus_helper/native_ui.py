@@ -21,12 +21,11 @@ from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete as delete_qt_object
 
-from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT, QML_DIR
 from .platform_theme import expose_platform_theme, register_platform_theme
+from .rust_backend import normalize_skip_record_mode, parse_target_accuracy, score_text
 from .settings import (SettingsBridge, appearance_preferences, load_config as load_workbench_config,
                        normalize_ui_backend)
-from .task_grading import score_text
 from .workbench_controller import (WorkbenchController, api_error_body, api_error_summary,
                                    is_model_missing_error, is_region_blocked_error,
                                    rejects_max_tokens_field)

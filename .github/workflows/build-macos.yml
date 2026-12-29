@@ -27,13 +27,38 @@ jobs:
           - arch: arm64
             runner: macos-15
             platform_id: darwin-arm64
+            rust_target: aarch64-apple-darwin
           - arch: x64
             runner: macos-15-intel
             platform_id: darwin-x64
+            rust_target: x86_64-apple-darwin
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Use the default Cargo registry in CI
+        run: rm -f rust/.cargo/config.toml
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> rust/target
+
+      - name: Build Rust desktop backend
+        run: cargo build --manifest-path rust/Cargo.toml -p unipus-cli --target "${{ matrix.rust_target }}" --release --locked
+        env:
+          UNIPUS_RUST_TARGET: ${{ matrix.rust_target }}
+
+      - name: Verify Rust JSON-lines desktop bridge
+        run: |
+          response=$(printf '%s\n' '{"op":"accuracy.parse_target","raw":"85-90"}' | "rust/target/${{ matrix.rust_target }}/release/unipus" --config rust/Cargo.toml bridge)
+          echo "$response" | grep -q '"label":"85-90"'
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -68,6 +93,8 @@ jobs:
         run: |
           python scripts/build_variant.py --mode "${{ matrix.mode }}"
           test -f "installer/UnipusAI-Helper-macOS-${{ matrix.arch }}-${{ matrix.mode }}.dmg" || (echo "::error::DMG was not produced" && exit 1)
+        env:
+          UNIPUS_RUST_TARGET: ${{ matrix.rust_target }}
 
       - name: Ship the release notes
         run: |

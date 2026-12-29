@@ -66,6 +66,25 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Use the default Cargo registry in CI
+        run: rm -f rust/.cargo/config.toml
+
+      - name: Install Rust bridge build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust bridge artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> rust/target
+
+      - name: Build Rust desktop bridge
+        run: cargo build --manifest-path rust/Cargo.toml -p unipus-cli --release --locked
+
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:

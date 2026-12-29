@@ -27,6 +27,8 @@ use unipus_llm::http::ReqwestSession;
 use unipus_llm::update_check::{check_for_update, DEFAULT_TIMEOUT};
 use unipus_strategies::StopToken;
 
+mod bridge;
+
 #[derive(Parser)]
 #[command(name = "unipus", version, about = "Unipus AI Helper（Rust 版）")]
 struct Cli {
@@ -73,6 +75,8 @@ enum Command {
     ProbeApi,
     /// 拉取配置中的 OpenAI 兼容接口模型列表
     FetchModels,
+    /// 桌面 Python UI 使用的 JSON-lines Rust 后端
+    Bridge,
 }
 
 #[derive(Subcommand)]
@@ -103,6 +107,11 @@ fn run() -> Result<ExitCode> {
         .init();
 
     let cli = Cli::parse();
+    // The desktop bridge serves pure business operations and must stay available
+    // even when the user's persisted application config is incomplete or invalid.
+    if let Command::Bridge = &cli.command {
+        return bridge::run();
+    }
     let config_path = cli
         .config
         .clone()
@@ -125,6 +134,7 @@ fn run() -> Result<ExitCode> {
         Command::CheckUpdate => cmd_check_update(),
         Command::ProbeApi => cmd_probe_api(&config),
         Command::FetchModels => cmd_fetch_models(&config),
+        Command::Bridge => unreachable!("bridge command was handled before loading config"),
     }
 }
 
@@ -455,6 +465,7 @@ mod tests {
         assert!(Cli::try_parse_from(["unipus", "batch", "--current-unit-only"]).is_ok());
         assert!(Cli::try_parse_from(["unipus", "probe-api"]).is_ok());
         assert!(Cli::try_parse_from(["unipus", "fetch-models"]).is_ok());
+        assert!(Cli::try_parse_from(["unipus", "bridge"]).is_ok());
     }
 
     #[test]

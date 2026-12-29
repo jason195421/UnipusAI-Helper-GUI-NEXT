@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .course_catalog import CourseCatalogMixin
-from .task_grading import selectable_task
+from .rust_backend import selectable_task
 from .update_check import start_update_check
 
 

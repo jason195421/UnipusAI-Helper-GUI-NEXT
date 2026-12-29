@@ -224,18 +224,28 @@ def ensure_writable_temp_dir() -> str:
     return ''
 
 
-from unipus_helper.accuracy_control import (AccuracyController, _normalize_tf as _normalize_tf_answer,
-                                            effective_score_threshold, parse_target_accuracy)
-from unipus_helper.browser import DEFAULT_BROWSER, get_spec, normalize_browser
+from unipus_helper.rust_backend import (
+    AccuracyController,
+    _normalize_tf as _normalize_tf_answer,
+    build_leaf_index,
+    effective_score_threshold,
+    leaf_detail_rows,
+    leaf_excluded_text,
+    leaf_pending_text,
+    normalize_browser,
+    normalize_skip_record_mode,
+    parse_target_accuracy,
+    read_grading_js,
+    row_status_text,
+    should_skip_publish_group_fast,
+    should_skip_record_question,
+    summarize_automatable_completion,
+    summarize_leaf_completion,
+    task_key,
+    keyword_positions,
+)
+from unipus_helper.browser import DEFAULT_BROWSER, get_spec
 from unipus_helper.course_catalog import describe_directory_page_state, select_course_unit
-from unipus_helper.record_skip import (normalize_skip_record_mode,
-                                       should_skip_publish_group_fast,
-                                       should_skip_record_question)
-from unipus_helper.task_grading import (READ_GRADING_JS, build_leaf_index, leaf_detail_rows,
-                                        leaf_excluded_text, leaf_pending_text, row_status_text,
-                                        summarize_automatable_completion, summarize_leaf_completion,
-                                        task_key)
-from unipus_helper.text_matching import keyword_positions
 
 gui_log_queue = queue.Queue()
 
@@ -12647,7 +12657,7 @@ class AISolver:
                 if self.stop_requested.wait(0.8):
                     return None
             result = self.driver.execute_async_script(
-                READ_GRADING_JS, resource.group(1), list(unit_ids)) or {}
+                read_grading_js(), resource.group(1), list(unit_ids)) or {}
         except Exception as exc:
             print(f"  平台叶子进度读取失败：{str(exc)[:80]}")
             logger.warning("平台叶子进度读取失败: %s", exc, exc_info=True)

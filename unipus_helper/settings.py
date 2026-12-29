@@ -15,9 +15,8 @@ import tempfile
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
-from .accuracy_control import parse_target_accuracy
 from .paths import PROJECT_ROOT
-from .record_skip import normalize_skip_record_mode
+from .rust_backend import normalize_skip_record_mode, parse_target_accuracy
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
 

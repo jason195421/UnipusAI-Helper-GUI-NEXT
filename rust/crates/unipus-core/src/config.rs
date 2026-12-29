@@ -53,6 +53,7 @@ impl Browser {
         let text = raw.as_str().unwrap_or_default().trim().to_ascii_lowercase();
         match text.as_str() {
             "chrome" | "google-chrome" | "google chrome" => Browser::Chrome,
+            "edge" | "msedge" | "microsoft-edge" | "microsoft edge" => Browser::Edge,
             _ => Browser::Edge,
         }
     }
@@ -882,6 +883,15 @@ mod tests {
         assert_eq!(AccuracyRange::parse(&json!("85")).unwrap().low, 85.0);
         assert!(AccuracyRange::parse(&json!("100")).unwrap().is_strict());
         assert!(!AccuracyRange::parse(&json!("99-100")).unwrap().is_strict());
+    }
+
+    #[test]
+    fn browser_aliases_match_desktop_normalization() {
+        assert_eq!(Browser::parse(&json!("chrome")), Browser::Chrome);
+        assert_eq!(Browser::parse(&json!("Google Chrome")), Browser::Chrome);
+        assert_eq!(Browser::parse(&json!("msedge")), Browser::Edge);
+        assert_eq!(Browser::parse(&json!("Microsoft Edge")), Browser::Edge);
+        assert_eq!(Browser::parse(&json!("unknown")), Browser::Edge);
     }
 
     #[test]

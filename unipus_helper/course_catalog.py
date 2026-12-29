@@ -4,10 +4,10 @@ import time
 from collections import Counter
 from urllib.parse import parse_qs, urlsplit
 
-from .task_grading import (READ_GRADING_JS, assign_task_records, attach_task_leaves,
-                           build_leaf_index, build_record_index, build_unit_names,
+from .rust_backend import (assign_task_records, attach_task_leaves, build_leaf_index,
+                           build_record_index, build_unit_names,
                            find_unlinked_study_records, format_unlinked_study_record_warnings,
-                           grading_text, score_text)
+                           grading_text, read_grading_js, score_text)
 
 
 def describe_directory_page_state(driver) -> dict:
@@ -551,7 +551,8 @@ class CourseCatalogMixin:
             unit_ids = list(dict.fromkeys(t['_unit_id'] for t in tabs if t.get('_unit_id')))
             if route.hostname == 'ucloud.unipus.cn' and resource and unit_ids:
                 self.gui_log_queue.put('正在读取学习记录中的计分标记...')
-                result = self.driver.execute_async_script(READ_GRADING_JS, resource.group(1), unit_ids) or {}
+                result = self.driver.execute_async_script(
+                    read_grading_js(), resource.group(1), unit_ids) or {}
                 units = result.get('units') or []
                 index = build_record_index(units)
                 leaf_index = build_leaf_index(units)

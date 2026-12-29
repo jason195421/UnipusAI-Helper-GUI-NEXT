@@ -23,8 +23,11 @@ Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登
 
 ## 桌面接入与 Python 清理边界
 
-- 桌面启动入口、QML / WPF 桥接以及课程控制器目前仍直接导入迁移表中的 Python 模块。现阶段删除这些模块会导致桌面启动或任务处理失败，因此保留兼容实现，等桌面调用切换到 Rust 后再逐项删除。
-- Windows workflow 现会编译 Rust CLI，并将 `unipus.exe` 放入桌面包的 `rust/` 目录。当前桌面工作台尚未通过该可执行文件运行任务，这一步只完成 Windows 编译和随包交付。
+- 桌面入口的目标正确率解析与控分、录音题跳过、文本匹配、课程学习记录计分与叶子核验、任务可选性、浏览器名称归一化现通过 `unipus_helper/rust_backend.py` 调用 Rust JSON-lines sidecar。控分控制器状态保存在长期运行的 Rust 进程内。
+- `course_catalog.py` 仍负责 Selenium 页面脚本、导航和 UI 适配。`READ_GRADING_JS` 仍作为浏览器内脚本常量保留在 Python 侧，脚本运行后的学习记录解析和任务关联交给 Rust。
+- Python 实现暂时保留，供兼容入口、Android 运行时和现有 Python 测试使用。待这些调用路径也完成切换并验证后，再按模块删除。
+- Windows 与 macOS 桌面构建均会编译或下载 Rust CLI，并把它放入桌面包。macOS 按 arm64 / x64 分别编译，`.app` 将 sidecar 放在 `Contents/Resources/rust/`。
+- QML / QObject 启动和桥接、Selenium 驱动适配、WPF 界面和录音平台接口仍由 Python、C# 或平台代码承载。
 
 ## 仍在 Python / Kotlin 的部分
 
@@ -37,8 +40,9 @@ Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登
 
 ## 当前验证
 
-- Rust workspace 测试通过 475 项，另有 2 项忽略。
-- Rust release workspace 构建成功，CLI 帮助命令可运行。
-- Python 测试通过 320 项，含一条既有的非法转义 `SyntaxWarning`。
+- Rust workspace 测试通过 476 项，另有 2 项忽略。
+- Rust release CLI 构建成功，CLI 帮助命令和 JSON-lines bridge 均可运行。
+- Python 测试通过 319 项，含一条既有的非法转义 `SyntaxWarning`；新增 Rust sidecar 集成测试覆盖 bridge 操作和学习记录脚本一致性。
+- Windows MSVC sidecar 已在本机编译，并通过 Python 适配层冒烟测试。`cargo clippy --workspace --all-targets` 成功，输出仓库既有 lint 警告。
 - Git `origin` 指向 `https://github.com/jason195421/UnipusAI-Helper-GUI-NEXT.git`，`upstream` 保留 `https://github.com/YSJohnson/UnipusAI-Helper.git`。
-- Windows Rust CLI 编译与桌面包交付 workflow 尚待 GitHub Actions 实际运行验证。
+- Windows 与 macOS 的 Rust sidecar 构建和桌面包交付 workflow 尚待 GitHub Actions 实际运行验证。

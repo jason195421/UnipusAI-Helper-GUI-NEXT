@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import importlib.machinery
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -105,15 +106,31 @@ def assemble_payload(mode):
     payload = payload_path(mode)
     if not payload.exists():
         raise SystemExit("[build] ERROR: PyInstaller output not found: " + str(payload))
-    if sys.platform == "win32" and is_ondir(payload):
-        rust_cli = ROOT / "rust" / "target" / "x86_64-pc-windows-msvc" / "release" / "unipus.exe"
-        bundled_cli = payload / "rust" / "unipus.exe"
+    if sys.platform in ("win32", "darwin"):
+        if sys.platform == "win32":
+            target = "x86_64-pc-windows-msvc"
+            filename = "unipus.exe"
+        else:
+            target = os.environ.get("UNIPUS_RUST_TARGET", "").strip()
+            if not target:
+                target = ("aarch64-apple-darwin" if platform.machine().lower() in ("arm64", "aarch64")
+                          else "x86_64-apple-darwin")
+            filename = "unipus"
+        rust_cli = ROOT / "rust" / "target" / target / "release" / filename
+        if payload.name.endswith(".app"):
+            bundled_cli = payload / "Contents" / "Resources" / "rust" / filename
+        else:
+            bundled_cli = payload / "rust" / filename
         if rust_cli.is_file():
             bundled_cli.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(rust_cli, bundled_cli)
             log("bundled Rust CLI: " + str(bundled_cli))
         elif not bundled_cli.is_file():
-            raise SystemExit("[build] ERROR: Rust CLI missing; build it or download the Windows Rust CLI artifact first")
+            raise SystemExit("[build] ERROR: Rust CLI missing; build the release CLI for this platform before packaging")
+        if sys.platform == "darwin" and payload.name.endswith(".app"):
+            codesign = shutil.which("codesign")
+            if codesign:
+                run([codesign, "--force", "--deep", "--sign", "-", payload])
     # Only Windows keeps config.json / logs next to the exe. On macOS paths.py
     # stores them under ~/Library/Application Support/UnipusAI-Helper.
     if sys.platform == "win32" and is_ondir(payload):
@@ -133,6 +150,10 @@ def verify_payload(mode, payload):
     if sys.platform == "darwin" and payload.name.endswith(".app"):
         if not (payload / "Contents" / "MacOS").is_dir():
             problems.append("malformed .app bundle: " + str(payload))
+        if not (payload / "Contents" / "Resources" / "rust" / "unipus").is_file():
+            problems.append("missing bundled Rust CLI (Contents/Resources/rust/unipus)")
+        elif not os.access(payload / "Contents" / "Resources" / "rust" / "unipus", os.X_OK):
+            problems.append("bundled Rust CLI is not executable")
     else:
         exe = payload / exe_filename(mode)
         if not exe.is_file() and not list(payload.rglob(exe_filename(mode))):
@@ -153,6 +174,8 @@ def verify_payload(mode, payload):
             problems.append("missing bundled LayUI-WPF desktop UI")
         if sys.platform == "win32" and not (payload / "rust" / "unipus.exe").is_file():
             problems.append("missing bundled Rust CLI (rust/unipus.exe)")
+        if sys.platform == "darwin" and not (payload / "rust" / "unipus").is_file():
+            problems.append("missing bundled Rust CLI (rust/unipus)")
     # 内置 Whisper 权重必须随 payload 发布（首次语音识别零联网）。
     if not list(payload.rglob("whisper_models/base.pt")):
         problems.append("missing bundled whisper_models/base.pt")
