@@ -492,7 +492,7 @@ class WorkbenchController(CourseCatalogMixin):
                     "canResume": False, "pendingSubmit": False, "current": 0,
                     "segments": 0, "elapsedMs": 0, "totalMs": 0, "remainingMs": 0,
                     "elapsedText": "0:00", "totalText": "0:00", "remainingText": "0:00",
-                    "taskTitle": ""}
+                    "taskTitle": "", "warning": ""}
         segments = plan.get("segments") or []
         index = max(0, min(int(plan.get("current_index", 0) or 0), len(segments)))
         segment = segments[index] if index < len(segments) else {}
@@ -531,6 +531,7 @@ class WorkbenchController(CourseCatalogMixin):
             "remainingText": self._study_format_time(remaining),
             "taskTitle": str((task or {}).get("l1_title") or segment.get("title")
                              or plan.get("current_title") or ""),
+            "warning": str(plan.get("warning") or ""),
         }
 
     def set_selection(self, ids, selected):
@@ -675,6 +676,12 @@ class WorkbenchController(CourseCatalogMixin):
             chosen = [task for task in self._tasks if task["id"] in self._selected]
             if not chosen:
                 return {"ok": False, "error": "请先选择至少一项任务。"}
+            required = [task for task in chosen
+                        if task.get("is_compulsory", task.get("required", True)) is not False]
+            skipped_elective_count = len(chosen) - len(required)
+            all_elective = not required
+            if required:
+                chosen = required
             course_keys = {self._study_course_key(task) for task in chosen}
             course_keys.discard("")
             if len(course_keys) > 1:
@@ -712,6 +719,12 @@ class WorkbenchController(CourseCatalogMixin):
             self._study_plan = {
                 "version": 1, "minutes": minutes, "total_ms": total_ms,
                 "auto_submit": bool(auto_submit), "mute_media": bool(mute_media),
+                "skipped_elective_count": skipped_elective_count,
+                "all_elective": all_elective,
+                "warning": ("所选任务均为非必修，平台可能不计入学习时长。"
+                            if all_elective else
+                            (f"学习时长模式已跳过 {skipped_elective_count} 项非必修任务。"
+                             if skipped_elective_count else "")),
                 "course_key": next(iter(course_keys), ""),
                 "current_index": 0,
                 "segments": [{"task_key": key, "title": next(

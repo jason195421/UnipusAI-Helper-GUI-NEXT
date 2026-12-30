@@ -17,6 +17,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -117,6 +118,7 @@ static VOICE_RE: Lazy<Regex> =
 enum EngineKind {
     Edge,
     Sapi,
+    OpenAi,
     Android,
 }
 
@@ -125,6 +127,7 @@ impl EngineKind {
         match self {
             EngineKind::Edge => "edge",
             EngineKind::Sapi => "sapi",
+            EngineKind::OpenAi => "openai-compatible",
             EngineKind::Android => "android",
         }
     }
@@ -147,6 +150,9 @@ pub struct TtsEngine {
     engine: String,
     voice: String,
     proxy: String,
+    api_base_url: String,
+    api_key: String,
+    api_model: String,
     rate: String,
     pitch: String,
     volume: String,
@@ -166,6 +172,9 @@ impl TtsEngine {
             engine: engine.trim().to_lowercase(),
             voice: voice.trim().to_owned(),
             proxy: proxy.trim().to_owned(),
+            api_base_url: String::new(),
+            api_key: String::new(),
+            api_model: "tts-1".to_owned(),
             rate: rate.to_owned(),
             pitch: "+0Hz".to_owned(),
             volume: "+0%".to_owned(),
@@ -175,20 +184,30 @@ impl TtsEngine {
 
     /// 从运行配置构造：`tts_engine` / `tts_voice` / `tts_proxy`，语速沿用 Python 默认 `+0%`。
     pub fn from_config(config: &Config) -> Self {
-        Self::new(
+        let mut engine = Self::new(
             &config.tts_engine,
             &config.tts_voice,
             &config.tts_proxy,
             "+0%",
-        )
+        );
+        engine.api_base_url = config.tts_base_url.trim().trim_end_matches('/').to_owned();
+        engine.api_key = config.tts_api_key.trim().to_owned();
+        engine.api_model = if config.tts_model.trim().is_empty() {
+            "tts-1".to_owned()
+        } else {
+            config.tts_model.trim().to_owned()
+        };
+        engine
     }
 
     /// 是否启用（Python：`engine not in ("off", "none", "disable", "disabled")`）。
     pub fn enabled(&self) -> bool {
-        !matches!(
-            self.engine.as_str(),
-            "off" | "none" | "disable" | "disabled"
-        )
+        match self.engine.as_str() {
+            "off" | "none" | "disable" | "disabled" => false,
+            "local" => !self.api_base_url.is_empty(),
+            "openai" => !self.api_base_url.is_empty() && !self.api_key.is_empty(),
+            _ => true,
+        }
     }
 
     /// 最近一次失败的描述；从未失败时为 `None`。
@@ -251,7 +270,15 @@ impl TtsEngine {
         mut run: impl FnMut(EngineKind) -> Result<(String, Vec<u8>), String>,
     ) -> Result<(String, Vec<u8>), String> {
         let words = word_count(spoken);
-        let key = cache_key(spoken, &self.voice, &self.rate, max_seconds);
+        let key = cache_key(
+            spoken,
+            &self.voice,
+            &self.rate,
+            max_seconds,
+            &self.engine,
+            &self.api_base_url,
+            &self.api_model,
+        );
         if let Some((format, data)) = self.state.lock().cache.get(&key).cloned() {
             debug!("TTS 复用缓存（{} 词）", words);
             return Ok((format, data));
@@ -295,6 +322,7 @@ impl TtsEngine {
         let outcome = match kind {
             EngineKind::Edge => self.synth_edge(spoken),
             EngineKind::Sapi => self.synth_sapi(spoken),
+            EngineKind::OpenAi => self.synth_openai(spoken),
             EngineKind::Android => Err("android 合成异常: 桌面版不支持 android 引擎".to_owned()),
         };
         if let Err(message) = &outcome {
@@ -347,6 +375,50 @@ impl TtsEngine {
         }
     }
 
+    /// 调用 OpenAI 兼容 `/audio/speech`；本地引擎允许免 Key。
+    fn synth_openai(&self, spoken: &str) -> Result<(String, Vec<u8>), String> {
+        let endpoint = resolve_tts_endpoint(&self.api_base_url)?;
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(90));
+        if !self.proxy.is_empty() {
+            builder =
+                builder.proxy(reqwest::Proxy::all(&self.proxy).map_err(|error| error.to_string())?);
+        }
+        let client = builder.build().map_err(|error| error.to_string())?;
+        let body = serde_json::json!({
+            "model": self.api_model,
+            "input": spoken,
+            "voice": if self.voice.is_empty() { "alloy" } else { &self.voice },
+            "response_format": "mp3",
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("创建 TTS 请求运行时失败: {error}"))?;
+        let response = runtime.block_on(async {
+            let mut request = client.post(endpoint).json(&body);
+            if !self.api_key.is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
+            request.send().await.map_err(|error| error.to_string())
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = runtime.block_on(response.text()).unwrap_or_default();
+            return Err(format!(
+                "OpenAI 兼容 TTS 返回 HTTP {status}: {}",
+                truncate_chars(&body, 180)
+            ));
+        }
+        let bytes = runtime
+            .block_on(response.bytes())
+            .map_err(|error| error.to_string())?
+            .to_vec();
+        if bytes.is_empty() {
+            return Err("OpenAI 兼容 TTS 返回空音频".to_owned());
+        }
+        Ok(("mp3".to_owned(), bytes))
+    }
+
     /// Python `_synth_sapi`：PowerShell 调用 System.Speech 生成 wav。
     fn synth_sapi(&self, spoken: &str) -> Result<(String, Vec<u8>), String> {
         let data = sapi_synthesize(spoken, &self.voice)?;
@@ -376,6 +448,7 @@ fn engine_order_for(engine: &str, android_env: bool) -> Vec<EngineKind> {
     match engine {
         "sapi" | "system" | "windows" => vec![EngineKind::Sapi],
         "edge" => vec![EngineKind::Edge],
+        "local" | "openai" => vec![EngineKind::OpenAi],
         _ => vec![EngineKind::Edge, EngineKind::Sapi],
     }
 }
@@ -389,10 +462,31 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// 缓存键：Python 用 `md5(f"{spoken}|{voice}|{rate}|{max_seconds}")`，这里改用 SipHash（仅作内存索引）。
-fn cache_key(spoken: &str, voice: &str, rate: &str, max_seconds: f64) -> u64 {
+fn cache_key(
+    spoken: &str,
+    voice: &str,
+    rate: &str,
+    max_seconds: f64,
+    engine: &str,
+    base_url: &str,
+    model: &str,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
-    format!("{spoken}|{voice}|{rate}|{max_seconds}").hash(&mut hasher);
+    format!("{spoken}|{voice}|{rate}|{max_seconds}|{engine}|{base_url}|{model}").hash(&mut hasher);
     hasher.finish()
+}
+
+fn resolve_tts_endpoint(base_url: &str) -> Result<String, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("请先填写 TTS 服务地址".to_owned());
+    }
+    let mut url = Url::parse(trimmed).map_err(|error| format!("TTS 服务地址无效: {error}"))?;
+    let path = url.path().trim_end_matches('/');
+    if !path.ends_with("/audio/speech") {
+        url.set_path(&format!("{path}/audio/speech"));
+    }
+    Ok(url.to_string())
 }
 
 fn now_unix_seconds() -> f64 {
@@ -1535,6 +1629,8 @@ mod tests {
             vec![EngineKind::Edge, EngineKind::Sapi]
         );
         assert_eq!(engine_order_for("edge", false), vec![EngineKind::Edge]);
+        assert_eq!(engine_order_for("local", false), vec![EngineKind::OpenAi]);
+        assert_eq!(engine_order_for("openai", false), vec![EngineKind::OpenAi]);
         for name in ["sapi", "system", "windows"] {
             assert_eq!(engine_order_for(name, false), vec![EngineKind::Sapi]);
         }
@@ -1649,6 +1745,7 @@ mod tests {
                     .synth_edge("hello world")
                     .map(|_| ("mp3".to_owned(), vec![1])),
                 EngineKind::Sapi => Ok(("wav".to_owned(), vec![7])),
+                EngineKind::OpenAi => unreachable!(),
                 EngineKind::Android => unreachable!(),
             }
         };

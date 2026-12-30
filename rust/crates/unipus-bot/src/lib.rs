@@ -13,6 +13,7 @@ pub mod catalog_driver;
 pub mod grading;
 pub mod recording;
 pub mod solver;
+pub mod speech;
 pub mod tts;
 pub mod ucampus;
 pub mod workbench;

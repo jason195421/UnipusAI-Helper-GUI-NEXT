@@ -442,14 +442,27 @@ impl<'a> RecordingExecutor<'a> {
             }
         }
         let seat = seat.ok_or_else(|| anyhow!("角色扮演录音按钮未出现"))?;
-        let info_value = self
-            .driver
-            .execute_script(ROLE_PLAY_INFO_JS, &[ScriptArg::Element(root)])?;
-        let info: RolePlayInfo =
-            serde_json::from_value(info_value.into_json()).context("无法读取角色台词")?;
-        if info.lines.is_empty() {
-            bail!("无法读取角色台词");
-        }
+        let info_deadline = Instant::now() + Duration::from_secs(8);
+        let info = loop {
+            if stop.is_cancelled() {
+                bail!("等待角色台词加载时收到停止请求");
+            }
+            let parsed = self
+                .driver
+                .execute_script(ROLE_PLAY_INFO_JS, &[ScriptArg::Element(root)])
+                .ok()
+                .and_then(|value| serde_json::from_value::<RolePlayInfo>(value.into_json()).ok())
+                .unwrap_or_default();
+            if !parsed.lines.is_empty() {
+                break parsed;
+            }
+            if Instant::now() >= info_deadline {
+                bail!("角色台词仍未加载完成，未开始录音");
+            }
+            if stop.wait(RECORD_POLL) {
+                bail!("等待角色台词加载时收到停止请求");
+            }
+        };
         let mut clips = Vec::with_capacity(info.lines.len());
         for line in info.lines {
             if stop.is_cancelled() {
@@ -1209,8 +1222,21 @@ fn timer_has_time(timer: &str) -> bool {
         || seconds.parse::<u32>().is_ok_and(|seconds| seconds > 0)
 }
 
-fn download_record_audio(url: &str) -> Result<Vec<u8>> {
-    if let Some(cached) = RECORD_AUDIO_CACHE.lock().get(url).cloned() {
+fn normalize_record_audio_url(url: &str) -> String {
+    let url = url.trim();
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_owned()
+    }
+}
+
+fn download_record_audio(raw_url: &str) -> Result<Vec<u8>> {
+    let url = normalize_record_audio_url(raw_url);
+    if url.is_empty() {
+        bail!("录音素材地址为空");
+    }
+    if let Some(cached) = RECORD_AUDIO_CACHE.lock().get(&url).cloned() {
         return Ok(cached);
     }
     let client = reqwest::Client::builder()
@@ -1248,7 +1274,7 @@ fn download_record_audio(url: &str) -> Result<Vec<u8>> {
     if cache.len() >= 64 {
         cache.clear();
     }
-    cache.insert(url.to_owned(), bytes.clone());
+    cache.insert(url, bytes.clone());
     Ok(bytes)
 }
 
@@ -1576,6 +1602,18 @@ mod tests {
                 .filter(|line| line.starts_with("click #"))
                 .count(),
             4
+        );
+    }
+
+    #[test]
+    fn protocol_relative_recording_urls_use_https() {
+        assert_eq!(
+            normalize_record_audio_url("  //media.example.test/line.mp3#track  "),
+            "https://media.example.test/line.mp3#track"
+        );
+        assert_eq!(
+            normalize_record_audio_url("http://media.example.test/line.mp3"),
+            "http://media.example.test/line.mp3"
         );
     }
 

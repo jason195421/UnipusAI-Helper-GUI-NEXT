@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::speech::OpenAiCompatibleTranscriber;
 use anyhow::{anyhow, bail, Context, Result};
 use unipus_browser::{Driver, DriverError, ElementId, FailureKind, ScriptArg};
 use unipus_core::config::{Config, SkipRecordMode};
@@ -27,7 +28,9 @@ use unipus_strategies::handlers::audio::AudioHandler;
 use unipus_strategies::handlers::discussion::{DiscussionBoardHandler, DiscussionComposer};
 use unipus_strategies::handlers::flashcard::FlashcardHandler;
 use unipus_strategies::handlers::self_check::SelfCheckHandler;
-use unipus_strategies::handlers::video::{PopupAnalyzer, VideoHandler};
+use unipus_strategies::handlers::video::{
+    NoTranscriber, PopupAnalyzer, VideoHandler, VideoTranscriber,
+};
 use unipus_strategies::handlers::{ContentHandler, HandleOutcome, HandlerContext};
 use unipus_strategies::parser::QuestionParser;
 use unipus_strategies::publish::{
@@ -242,6 +245,7 @@ pub struct Solver {
     driver: Arc<dyn Driver>,
     answerer: Arc<dyn SolverAnswerer>,
     tts: Arc<dyn SpeechSynthesizer>,
+    transcriber: Arc<dyn VideoTranscriber>,
     record_score_threshold: f64,
     skip_record_mode: SkipRecordMode,
     publish_iframe_depth: AtomicU32,
@@ -265,7 +269,9 @@ impl Solver {
         let record_score_threshold = config.record_score_threshold;
         let skip_record_mode = config.skip_record_mode;
         let tts = Arc::new(TtsEngine::from_config(&config));
+        let transcriber = Arc::new(OpenAiCompatibleTranscriber::from_config(&config));
         Self::with_answerer_and_speech(driver, Arc::new(BlockingLlmAnswerer::new(config)), tts)
+            .with_transcriber(transcriber)
             .with_record_score_threshold(record_score_threshold)
             .with_skip_record_mode(skip_record_mode)
     }
@@ -285,6 +291,7 @@ impl Solver {
             driver,
             answerer,
             tts,
+            transcriber: Arc::new(NoTranscriber),
             record_score_threshold: 60.0,
             skip_record_mode: SkipRecordMode::Off,
             publish_iframe_depth: AtomicU32::new(0),
@@ -293,6 +300,12 @@ impl Solver {
             last_outcome: Mutex::new(SolverOutcome::Idle),
             submit_timeout: 18.0,
         }
+    }
+
+    /// 注入视频/音频转写服务。
+    pub fn with_transcriber(mut self, transcriber: Arc<dyn VideoTranscriber>) -> Self {
+        self.transcriber = transcriber;
+        self
     }
 
     /// 设置录音结果的最低分数；有限值才会覆盖默认阈值。
@@ -798,7 +811,7 @@ impl Solver {
         let mut group_tasks: Vec<(PublishQuestionGroup, String, Vec<Question>, bool)> = Vec::new();
         let mut skipped_record_questions = Vec::new();
         let mut next_number = 1usize;
-        for group in scoped_groups {
+        for mut group in scoped_groups {
             if stop.is_cancelled() {
                 bail!("收集新版 ipublish 题组时收到停止请求");
             }
@@ -830,6 +843,11 @@ impl Solver {
                 }
                 next_number = next_number.saturating_add(question_count);
                 continue;
+            }
+            if group.group_type == "oral_personal_state_group"
+                && parser.top_level_question_count(group.element) == 0
+            {
+                self.wait_for_publish_oral_group(&parser, &mut group, stop)?;
             }
             let questions = if group.kind == "skip" {
                 Vec::new()
@@ -1094,6 +1112,12 @@ impl Solver {
         target_seconds: f64,
         stop: &StopToken,
     ) -> Result<String> {
+        if !self.tts.enabled() {
+            bail!(
+                "第 {} 题需要 TTS 生成录音，但未配置可用的 TTS 服务",
+                question.number
+            );
+        }
         if !self.answerer.is_available() {
             bail!(
                 "第 {} 题需要 AI 生成口语稿，但未配置可用的 AI 接口",
@@ -1119,16 +1143,66 @@ impl Solver {
         Ok(script.trim().to_owned())
     }
 
+    fn wait_for_publish_oral_group(
+        &self,
+        parser: &PublishQuestionParser<'_>,
+        group: &mut PublishQuestionGroup,
+        stop: &StopToken,
+    ) -> Result<()> {
+        let original_id = self
+            .driver
+            .attribute(group.element, "id")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if stop.is_cancelled() {
+                bail!("等待新版口语题小题加载时收到停止请求");
+            }
+            if parser.top_level_question_count(group.element) > 0 {
+                return Ok(());
+            }
+            if !original_id.is_empty() {
+                for candidate in self.driver.find_elements(
+                    "[data-ipublish-question-group-type='oral_personal_state_group']",
+                )? {
+                    let candidate_id = self
+                        .driver
+                        .attribute(candidate, "id")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    if candidate_id == original_id {
+                        group.element = candidate;
+                        break;
+                    }
+                }
+                if parser.top_level_question_count(group.element) > 0 {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("新版口语题题组仍未加载出小题，保留任务未完成");
+            }
+            if stop.wait(Duration::from_millis(50)) {
+                bail!("等待新版口语题小题加载时收到停止请求");
+            }
+        }
+    }
+
     fn content_handlers(&self) -> Vec<Box<dyn ContentHandler + Send + Sync>> {
         let available = self.answerer.is_available();
         let mut discussion = DiscussionBoardHandler::default();
         if available {
             discussion.composer = Some(Arc::new(DiscussionAnswerer(self.answerer.clone())));
         }
-        let video = VideoHandler::new().with_analyzer(
-            available
-                .then(|| Arc::new(VideoAnswerer(self.answerer.clone())) as Arc<dyn PopupAnalyzer>),
-        );
+        let video =
+            VideoHandler::new()
+                .with_transcriber(self.transcriber.clone())
+                .with_analyzer(available.then(|| {
+                    Arc::new(VideoAnswerer(self.answerer.clone())) as Arc<dyn PopupAnalyzer>
+                }));
         vec![
             Box::new(discussion),
             Box::new(AudioHandler::default()),

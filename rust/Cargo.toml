@@ -29,7 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["serde"] }
 # Windows MSVC 上 rustls 默认的 aws-lc 需要 cmake/NASM，native-tls 直接走系统 TLS 栈
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "gzip", "stream", "multipart"] }
 async-trait = "0.1"
 dirs = "6"
 once_cell = "1"

@@ -429,6 +429,15 @@ pub struct Config {
     pub tts_engine: String,
     pub tts_voice: String,
     pub tts_proxy: String,
+    /// OpenAI 兼容 TTS 服务地址、密钥和模型；本地服务可留空密钥。
+    pub tts_base_url: String,
+    pub tts_api_key: String,
+    pub tts_model: String,
+    /// 视频/音频转写服务，支持 local（免 Key）和 openai（需要 Key）。
+    pub stt_engine: String,
+    pub stt_base_url: String,
+    pub stt_api_key: String,
+    pub stt_model: String,
     pub screenshot: bool,
     pub browser: Browser,
     pub record_score_threshold: f64,
@@ -467,6 +476,13 @@ impl Default for Config {
             tts_engine: "auto".into(),
             tts_voice: String::new(),
             tts_proxy: String::new(),
+            tts_base_url: String::new(),
+            tts_api_key: String::new(),
+            tts_model: "tts-1".into(),
+            stt_engine: "off".into(),
+            stt_base_url: String::new(),
+            stt_api_key: String::new(),
+            stt_model: "whisper-1".into(),
             screenshot: false,
             browser: Browser::Edge,
             record_score_threshold: 70.0,
@@ -511,6 +527,13 @@ impl Config {
             tts_engine: non_empty_string(&get("tts_engine")).unwrap_or_else(|| "auto".into()),
             tts_voice: text(&get("tts_voice")),
             tts_proxy: text(&get("tts_proxy")),
+            tts_base_url: text(&get("tts_base_url")),
+            tts_api_key: text(&get("tts_api_key")),
+            tts_model: non_empty_string(&get("tts_model")).unwrap_or_else(|| "tts-1".into()),
+            stt_engine: non_empty_string(&get("stt_engine")).unwrap_or_else(|| "off".into()),
+            stt_base_url: text(&get("stt_base_url")),
+            stt_api_key: text(&get("stt_api_key")),
+            stt_model: non_empty_string(&get("stt_model")).unwrap_or_else(|| "whisper-1".into()),
             screenshot: as_bool(&get("screenshot"), false),
             browser: Browser::parse(&get("browser")),
             record_score_threshold: threshold(
@@ -595,6 +618,13 @@ impl Config {
         put("tts_engine", json!(self.tts_engine));
         put("tts_voice", json!(self.tts_voice));
         put("tts_proxy", json!(self.tts_proxy));
+        put("tts_base_url", json!(self.tts_base_url));
+        put("tts_api_key", json!(self.tts_api_key));
+        put("tts_model", json!(self.tts_model));
+        put("stt_engine", json!(self.stt_engine));
+        put("stt_base_url", json!(self.stt_base_url));
+        put("stt_api_key", json!(self.stt_api_key));
+        put("stt_model", json!(self.stt_model));
         put("screenshot", json!(self.screenshot));
         put("answer_api_enabled", json!(self.answer_api_enabled));
         put("answer_api_cache", json!(self.answer_api_cache));
@@ -771,7 +801,7 @@ fn clean_token(raw: &Value) -> String {
 }
 
 fn extra_keys(obj: &Map<String, Value>) -> BTreeMap<String, Value> {
-    const KNOWN: [&str; 31] = [
+    const KNOWN: [&str; 38] = [
         "url",
         "username",
         "password",
@@ -784,6 +814,13 @@ fn extra_keys(obj: &Map<String, Value>) -> BTreeMap<String, Value> {
         "tts_engine",
         "tts_voice",
         "tts_proxy",
+        "tts_base_url",
+        "tts_api_key",
+        "tts_model",
+        "stt_engine",
+        "stt_base_url",
+        "stt_api_key",
+        "stt_model",
         "screenshot",
         "browser",
         "record_score_threshold",

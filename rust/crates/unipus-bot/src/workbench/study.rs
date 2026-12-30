@@ -52,6 +52,7 @@ pub struct StudySnapshot {
     pub remaining_text: String,
     #[serde(rename = "taskTitle")]
     pub task_title: String,
+    pub warning: String,
 }
 
 /// 一段学习计划的提交状态。
@@ -112,6 +113,15 @@ pub struct StudyPlan {
     /// 批量计划所属课程键。
     #[serde(default)]
     pub course_key: String,
+    /// 混合勾选时从学习时长计划中自动排除的非必修任务数。
+    #[serde(default)]
+    pub skipped_elective_count: usize,
+    /// 所选任务全部为非必修时为 true；保留执行并向用户提醒。
+    #[serde(default)]
+    pub all_elective: bool,
+    /// 创建计划时需要向用户展示的提示。
+    #[serde(default)]
+    pub warning: String,
     /// 当前分段下标，可等于 segments.len() 表示完成。
     #[serde(default)]
     pub current_index: usize,
@@ -150,6 +160,25 @@ impl WorkbenchController {
             .iter()
             .filter(|task| state.selected.contains(&task.id))
             .collect();
+        let required: Vec<&TaskInfo> = selected
+            .iter()
+            .copied()
+            .filter(|task| task.is_compulsory)
+            .collect();
+        let skipped_elective_count = selected.len().saturating_sub(required.len());
+        let all_elective = !selected.is_empty() && required.is_empty();
+        let selected = if required.is_empty() {
+            selected
+        } else {
+            required
+        };
+        let warning = if all_elective {
+            "所选任务均为非必修，平台可能不计入学习时长。".to_owned()
+        } else if skipped_elective_count > 0 {
+            format!("学习时长模式已跳过 {skipped_elective_count} 项非必修任务。")
+        } else {
+            String::new()
+        };
         let course_keys: BTreeSet<String> = selected
             .iter()
             .map(|task| study_course_key(task))
@@ -195,6 +224,9 @@ impl WorkbenchController {
             current_url: String::new(),
             current_title: String::new(),
             course_key,
+            skipped_elective_count,
+            all_elective,
+            warning,
             current_index: 0,
             segments,
         };
@@ -233,6 +265,9 @@ impl WorkbenchController {
             current_url: current_url.to_owned(),
             current_title: current_title.to_owned(),
             course_key: String::new(),
+            skipped_elective_count: 0,
+            all_elective: false,
+            warning: String::new(),
             current_index: 0,
             segments: vec![StudySegment {
                 task_key: "__current_page__".to_owned(),
@@ -1254,6 +1289,7 @@ pub(super) fn build_study_snapshot(state: &State) -> StudySnapshot {
         task_title: current
             .map(|segment| segment.title.clone())
             .unwrap_or_default(),
+        warning: plan.warning.clone(),
     }
 }
 
@@ -1276,6 +1312,7 @@ fn empty_study_snapshot() -> StudySnapshot {
         total_text: "0:00".to_owned(),
         remaining_text: "0:00".to_owned(),
         task_title: String::new(),
+        warning: String::new(),
     }
 }
 
@@ -1381,6 +1418,13 @@ pub(super) fn load_study_plan(path: &Path) -> Option<StudyPlan> {
         current_url: value_as_text(payload.get("current_url")),
         current_title: value_as_text(payload.get("current_title")),
         course_key: value_as_text(payload.get("course_key")),
+        skipped_elective_count: payload
+            .get("skipped_elective_count")
+            .and_then(value_as_i64)
+            .unwrap_or(0)
+            .max(0) as usize,
+        all_elective: payload.get("all_elective").is_some_and(value_truthy),
+        warning: value_as_text(payload.get("warning")),
         current_index: current_index.min(segments.len()),
         segments,
     })

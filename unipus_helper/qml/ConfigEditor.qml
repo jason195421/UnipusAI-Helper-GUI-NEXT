@@ -114,9 +114,16 @@ ApplicationWindow {
                                 { key: "record_score_threshold", label: "录音、朗读达标分", hint: "70（0–100）" },
                                 { key: "score_threshold", label: "其余题型达标分", hint: "80（0–100）" },
                                 { key: "target_accuracy", label: "目标正确率（实验性）", hint: "100（关闭），或填 85 / 80-90" },
-                                { key: "tts_engine", label: "录音题 TTS 引擎", hint: "auto / edge / sapi / off" },
-                                { key: "tts_voice", label: "TTS 音色", hint: "留空使用默认英语音色" },
+                                { key: "tts_engine", label: "录音题 TTS 引擎", hint: "auto / edge / sapi / local / openai / off" },
+                                { key: "tts_base_url", label: "TTS 服务地址", hint: "OpenAI 兼容服务，例如 http://127.0.0.1:8880/v1" },
+                                { key: "tts_api_key", label: "TTS API Key", hint: "本地服务可留空" },
+                                { key: "tts_model", label: "TTS 模型", hint: "tts-1 或本地服务模型名" },
+                                { key: "tts_voice", label: "TTS 音色", hint: "例如 alloy；留空使用默认音色" },
                                 { key: "tts_proxy", label: "TTS 代理", hint: "可选，例如 http://127.0.0.1:7890" },
+                                { key: "stt_engine", label: "音频转写引擎", hint: "off / local / openai" },
+                                { key: "stt_base_url", label: "STT 服务地址", hint: "OpenAI 兼容服务，例如 http://127.0.0.1:9000/v1" },
+                                { key: "stt_api_key", label: "STT API Key", hint: "本地服务可留空" },
+                                { key: "stt_model", label: "STT 模型", hint: "whisper-1 或本地服务模型名" },
                                 { key: "browser", label: "浏览器", hint: "edge（默认）/ chrome" }
                             ]
                             delegate: ColumnLayout {
@@ -140,7 +147,7 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         implicitHeight: 38
                                         text: configEditor.values[fieldRow.modelData.key] == null ? "" : String(configEditor.values[fieldRow.modelData.key])
-                                        echoMode: fieldRow.modelData.key === "password" || fieldRow.modelData.key === "api_key" ? TextInput.Password : TextInput.Normal
+                                        echoMode: fieldRow.modelData.key === "password" || fieldRow.modelData.key === "api_key" || fieldRow.modelData.key === "tts_api_key" || fieldRow.modelData.key === "stt_api_key" ? TextInput.Password : TextInput.Normal
                                         placeholderText: fieldRow.modelData.hint
                                         placeholderTextColor: Theme.muted
                                         color: Theme.ink; selectionColor: Theme.accentFill

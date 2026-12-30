@@ -577,6 +577,11 @@ impl<'a> PublishQuestionParser<'a> {
         clean_text(&unique.join("\n"), Some(12_000))
     }
 
+    /// 当前已经挂载到题组中的顶层题目数量，用于等待异步口语题完成渲染。
+    pub fn top_level_question_count(&self, group: ElementId) -> usize {
+        self.question_nodes(group).len()
+    }
+
     fn question_nodes(&self, group: ElementId) -> Vec<ElementId> {
         self.driver
             .find_elements_in(group, QUESTION_SELECTOR)

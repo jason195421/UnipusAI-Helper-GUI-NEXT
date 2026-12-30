@@ -206,13 +206,56 @@ impl<'a> AnswerExecutor<'a> {
                 .next()
                 .unwrap_or_default();
         }
-        if cap_at_500 {
-            text = parse::limit_text_answer(&text, 500);
+        let platform_limit = self.platform_text_limit(q.inputs[0]);
+        let max_chars = if cap_at_500 {
+            Some(platform_limit.map_or(500, |limit| limit.min(500)))
+        } else {
+            platform_limit
+        };
+        if let Some(limit) = max_chars {
+            text = parse::limit_text_answer(&text, limit);
         }
         if text.is_empty() {
             return Ok(false);
         }
         self.fill_input(q.inputs[0], &text)
+    }
+
+    /// 读取平台文本题上限：优先用 input/textarea 的 maxlength，再看附近的计数字段。
+    fn platform_text_limit(&self, input: CoreElementId) -> Option<usize> {
+        let input = WebElementId::from(input);
+        if let Some(limit) = self
+            .driver
+            .attribute(input, "maxlength")
+            .ok()
+            .flatten()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+        {
+            return Some(limit);
+        }
+
+        let mut ancestor = self.driver.parent(input).ok().flatten();
+        for _ in 0..4 {
+            let Some(element) = ancestor else { break };
+            if let Some(limit) = self
+                .driver
+                .attribute(element, "data-count")
+                .ok()
+                .flatten()
+                .and_then(|value| {
+                    value
+                        .split_once('/')
+                        .map(|(_, maximum)| maximum.trim().to_owned())
+                })
+                .and_then(|maximum| maximum.parse::<usize>().ok())
+                .filter(|limit| *limit > 0)
+            {
+                return Some(limit);
+            }
+            ancestor = self.driver.parent(element).ok().flatten();
+        }
+        None
     }
 
     fn fill_cloze(&self, q: &Question, answer: &str) -> unipus_browser::DriverResult<bool> {

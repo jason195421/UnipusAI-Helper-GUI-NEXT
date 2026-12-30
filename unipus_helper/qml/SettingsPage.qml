@@ -28,8 +28,15 @@ Rectangle {
         targetAccuracyField.text = String(c.target_accuracy === undefined ? "100" : c.target_accuracy)
         skipRecordModeField.text = String(c.skip_record_mode || "off")
         ttsEngineField.text = String(c.tts_engine || "auto")
+        ttsBaseUrlField.text = String(c.tts_base_url || "")
+        ttsApiKeyField.text = String(c.tts_api_key || "")
+        ttsModelField.text = String(c.tts_model || "tts-1")
         ttsVoiceField.text = String(c.tts_voice || "")
         ttsProxyField.text = String(c.tts_proxy || "")
+        sttEngineField.text = String(c.stt_engine || "off")
+        sttBaseUrlField.text = String(c.stt_base_url || "")
+        sttApiKeyField.text = String(c.stt_api_key || "")
+        sttModelField.text = String(c.stt_model || "whisper-1")
         browserField.text = String(c.browser || "edge")
         tokenField.text = String(c.token_full || "")
         debugCheck.checked = !!c.debug_mode
@@ -55,8 +62,15 @@ Rectangle {
             "skip_record_mode": skipRecordModeField.text,
             "debug_mode": debugCheck.checked,
             "tts_engine": ttsEngineField.text,
+            "tts_base_url": ttsBaseUrlField.text,
+            "tts_api_key": ttsApiKeyField.text,
+            "tts_model": ttsModelField.text,
             "tts_voice": ttsVoiceField.text,
             "tts_proxy": ttsProxyField.text,
+            "stt_engine": sttEngineField.text,
+            "stt_base_url": sttBaseUrlField.text,
+            "stt_api_key": sttApiKeyField.text,
+            "stt_model": sttModelField.text,
             "browser": browserField.text,
             "screenshot": screenshotCheck.checked,
             "answer_api_enabled": answerApiCheck.checked,
@@ -209,7 +223,7 @@ Rectangle {
                     ConfigField { id: temperatureField; objectName: "cfg_temperature"; placeholderText: "0.3" }
                 }
 
-                UiText { text: "录音题、浏览器与高级"; font.pixelSize: 15; font.weight: Font.DemiBold; color: Theme.ink; Layout.fillWidth: true; Layout.topMargin: 10 }
+                UiText { text: "语音服务、浏览器与高级"; font.pixelSize: 15; font.weight: Font.DemiBold; color: Theme.ink; Layout.fillWidth: true; Layout.topMargin: 10 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.subtleLine }
 
                 RowLayout {
@@ -241,7 +255,22 @@ Rectangle {
                 RowLayout {
                     Layout.fillWidth: true; spacing: 16
                     UiText { text: "TTS 引擎"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
-                    ConfigField { id: ttsEngineField; objectName: "cfg_tts_engine"; placeholderText: "auto / edge / sapi / off" }
+                    ConfigField { id: ttsEngineField; objectName: "cfg_tts_engine"; placeholderText: "auto / edge / sapi / local / openai / off" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "TTS 服务地址"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: ttsBaseUrlField; objectName: "cfg_tts_base_url"; placeholderText: "OpenAI 兼容，例如 http://127.0.0.1:8880/v1" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "TTS API Key"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: ttsApiKeyField; objectName: "cfg_tts_api_key"; echoMode: TextInput.Password; placeholderText: "本地服务可留空" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "TTS 模型"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: ttsModelField; objectName: "cfg_tts_model"; placeholderText: "tts-1 或本地服务模型名" }
                 }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 16
@@ -252,6 +281,26 @@ Rectangle {
                     Layout.fillWidth: true; spacing: 16
                     UiText { text: "TTS 代理（可选）"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
                     ConfigField { id: ttsProxyField; objectName: "cfg_tts_proxy"; placeholderText: "例如 http://127.0.0.1:7890" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "STT 引擎"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: sttEngineField; objectName: "cfg_stt_engine"; placeholderText: "off / local / openai" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "STT 服务地址"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: sttBaseUrlField; objectName: "cfg_stt_base_url"; placeholderText: "OpenAI 兼容，例如 http://127.0.0.1:9000/v1" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "STT API Key"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: sttApiKeyField; objectName: "cfg_stt_api_key"; echoMode: TextInput.Password; placeholderText: "本地服务可留空" }
+                }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 16
+                    UiText { text: "STT 模型"; Layout.preferredWidth: 128; color: Theme.secondary; font.pixelSize: 13 }
+                    ConfigField { id: sttModelField; objectName: "cfg_stt_model"; placeholderText: "whisper-1 或本地服务模型名" }
                 }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 16

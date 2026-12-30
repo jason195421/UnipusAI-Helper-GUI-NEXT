@@ -36,9 +36,16 @@ DEFAULT_CONFIG = {
     "skip_record_mode": "off",
     "debug_mode": False,
     # 录音题（Exercise 2 这类主观题）没有原声，需要 TTS 生成语音
-    "tts_engine": "auto",   # auto / edge / sapi / off
+    "tts_engine": "auto",   # auto / edge / sapi / local / openai / off
     "tts_voice": "",
     "tts_proxy": "",
+    "tts_base_url": "",
+    "tts_api_key": "",
+    "tts_model": "tts-1",
+    "stt_engine": "off",
+    "stt_base_url": "",
+    "stt_api_key": "",
+    "stt_model": "whisper-1",
     "screenshot": False,
     "answer_api_enabled": True,
     "update_check": True,
@@ -52,7 +59,9 @@ DEFAULT_CONFIG = {
 
 STRING_FIELDS = (
     "username", "password", "url", "token_full", "api_key", "base_url",
-    "model", "tts_engine", "tts_voice", "tts_proxy", "browser",
+    "model", "tts_engine", "tts_base_url", "tts_api_key", "tts_model",
+    "tts_voice", "tts_proxy", "stt_engine", "stt_base_url", "stt_api_key",
+    "stt_model", "browser",
     "target_accuracy", "skip_record_mode",
 )
 

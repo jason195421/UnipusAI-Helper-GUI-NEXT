@@ -472,6 +472,13 @@ ApplicationWindow {
                             onClicked: workbench.clearStudyPlan()
                         }
                     }
+                    UiText {
+                        objectName: "studyTaskWarning"
+                        visible: studyPanel.study.warning !== undefined && studyPanel.study.warning !== ""
+                        text: studyPanel.study.warning || ""
+                        color: Theme.warning; font.pixelSize: 12
+                        Layout.fillWidth: true; wrapMode: Text.Wrap
+                    }
                     ProgressTrack {
                         visible: studyPanel.study.available
                         Layout.fillWidth: true; implicitHeight: 4

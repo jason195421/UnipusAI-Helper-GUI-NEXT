@@ -146,6 +146,59 @@ fn batch_plan_uses_selected_tasks_and_allocates_the_full_duration() {
 }
 
 #[test]
+fn batch_plan_filters_electives_when_required_tasks_are_selected() {
+    let controller = WorkbenchController::new(None);
+    controller.set_ready(true);
+    controller.replace_tasks(vec![
+        task(
+            "required",
+            "Required",
+            "https://ucloud.unipus.cn/app/cmgt/resource-detail/42",
+            true,
+        ),
+        task(
+            "elective",
+            "Elective",
+            "https://ucloud.unipus.cn/app/cmgt/resource-detail/42",
+            false,
+        ),
+    ]);
+    controller
+        .set_selection(&["required".to_owned(), "elective".to_owned()], true)
+        .unwrap();
+
+    let plan = controller.create_study_plan(10, false, true).unwrap();
+
+    assert_eq!(plan.segments.len(), 1);
+    assert!(plan.segments[0].title.contains("Required"));
+    assert_eq!(plan.skipped_elective_count, 1);
+    assert!(!plan.all_elective);
+    assert!(plan.warning.contains("跳过 1 项非必修"));
+    assert_eq!(controller.snapshot().study.warning, plan.warning);
+}
+
+#[test]
+fn batch_plan_keeps_all_electives_and_warns() {
+    let controller = WorkbenchController::new(None);
+    controller.set_ready(true);
+    controller.replace_tasks(vec![task(
+        "elective",
+        "Elective",
+        "https://ucloud.unipus.cn/app/cmgt/resource-detail/42",
+        false,
+    )]);
+    controller
+        .set_selection(&["elective".to_owned()], true)
+        .unwrap();
+
+    let plan = controller.create_study_plan(10, false, true).unwrap();
+
+    assert_eq!(plan.segments.len(), 1);
+    assert!(plan.all_elective);
+    assert!(plan.warning.contains("可能不计入学习时长"));
+}
+
+#[test]
 fn plan_validation_rejects_mixed_courses_and_invalid_minutes() {
     let controller = WorkbenchController::new(None);
     controller.set_ready(true);

@@ -31,6 +31,43 @@ class WorkbenchCurrentStudyTests(unittest.TestCase):
         self.controller._ready = True
         self.addCleanup(self.controller.close)
 
+    def test_batch_study_filters_elective_tasks_when_required_tasks_are_selected(self):
+        self.controller._tasks = [
+            {"id": "required", "is_compulsory": True, "l1_title": "必修任务",
+             "display": "必修任务", "_directory_url": "/resource-detail/course"},
+            {"id": "elective", "is_compulsory": False, "l1_title": "选修任务",
+             "display": "选修任务", "_directory_url": "/resource-detail/course"},
+        ]
+        self.controller._selected = {"required", "elective"}
+
+        with patch.object(self.controller, "start_action", return_value={"ok": True}):
+            result = self.controller.create_study_plan(45)
+
+        self.assertTrue(result["ok"])
+        plan = self.controller._study_plan
+        self.assertTrue(plan["segments"])
+        self.assertEqual({segment["title"] for segment in plan["segments"]}, {"必修任务"})
+        self.assertEqual(plan["skipped_elective_count"], 1)
+        self.assertIn("跳过 1 项非必修", plan["warning"])
+
+    def test_batch_study_keeps_all_elective_tasks_and_warns(self):
+        self.controller._tasks = [
+            {"id": "elective", "is_compulsory": False, "l1_title": "选修任务",
+             "display": "选修任务", "_directory_url": "/resource-detail/course"},
+        ]
+        self.controller._selected = {"elective"}
+
+        with patch.object(self.controller, "start_action", return_value={"ok": True}):
+            result = self.controller.create_study_plan(45)
+
+        self.assertTrue(result["ok"])
+        plan = self.controller._study_plan
+        self.assertTrue(plan["segments"])
+        self.assertEqual({segment["title"] for segment in plan["segments"]}, {"选修任务"})
+        self.assertTrue(plan["all_elective"])
+        self.assertIn("可能不计入学习时长", plan["warning"])
+        self.assertEqual(self.controller._study_snapshot()["warning"], plan["warning"])
+
     def test_current_page_plan_records_page_and_submit_option(self):
         with patch.object(self.controller, "start_action", return_value={"ok": True}):
             result = self.controller.create_current_study_plan(
