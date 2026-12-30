@@ -22,6 +22,7 @@ except ImportError:
     winsound = _MockWinsound()
 import shutil
 import subprocess
+import urllib.error
 import urllib.request
 import queue
 import weakref
@@ -6356,6 +6357,8 @@ class AnswerExecutor:
     RECORD_MIN_SCORE = 60
     RECORD_MAX_SECONDS = 105.0
     RECORD_AUDIO_CACHE: Dict[str, bytes] = {}
+    RECORD_AUDIO_DOWNLOAD_ATTEMPTS = 3
+    RECORD_AUDIO_RETRY_DELAYS = (0.4, 1.0)
 
     def _answer_record(self, q: Question, answer: str = "") -> bool:
         items = list(q.record_items or [])
@@ -7044,9 +7047,13 @@ class AnswerExecutor:
                 return False
             clips = []
             for line in info['lines']:
-                data = self._download_record_audio((line.get('url') or '').split('#')[0])
+                audio_url = (line.get('url') or '').split('#')[0].strip()
+                if not audio_url:
+                    print('\t角色台词缺少参考音频地址')
+                    return False
+                data = self._download_record_audio(audio_url)
                 if not data:
-                    print('\t角色台词缺少参考音频')
+                    print('\t角色台词参考音频下载失败或为空，当前题目保持未确认')
                     return False
                 clips.append(base64.b64encode(data).decode())
             prepared = self.driver.execute_async_script("""
@@ -7137,23 +7144,46 @@ class AnswerExecutor:
         cached = self.RECORD_AUDIO_CACHE.get(url)
         if cached:
             return cached
-        try:
-            request = urllib.request.Request(url, headers={
-                'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                               'AppleWebKit/537.36 (KHTML, like Gecko) '
-                               'Chrome/120.0 Safari/537.36'),
-                'Referer': 'https://ucontent.unipus.cn/',
-            })
-            with urllib.request.urlopen(request, timeout=20) as response:
-                data = response.read()
-            if data:
+        request = urllib.request.Request(url, headers={
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                           'Chrome/120.0 Safari/537.36'),
+            'Referer': 'https://ucontent.unipus.cn/',
+        })
+        for attempt in range(self.RECORD_AUDIO_DOWNLOAD_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    data = response.read()
+                if not data:
+                    print("\t参考音频下载失败: 响应为空")
+                    return None
                 if len(self.RECORD_AUDIO_CACHE) >= 64:
                     self.RECORD_AUDIO_CACHE.clear()
                 self.RECORD_AUDIO_CACHE[url] = data
                 return data
-        except Exception as exc:
-            print(f"\t参考音频下载失败: {str(exc)[:80]}")
+            except Exception as exc:
+                retryable = self._record_audio_download_is_retryable(exc)
+                exhausted = attempt + 1 >= self.RECORD_AUDIO_DOWNLOAD_ATTEMPTS
+                if not retryable or exhausted:
+                    print(
+                        f"\t参考音频下载失败（尝试 {attempt + 1}/{self.RECORD_AUDIO_DOWNLOAD_ATTEMPTS} 次）: "
+                        f"{str(exc)[:80]}"
+                    )
+                    return None
+                delay_index = min(attempt, len(self.RECORD_AUDIO_RETRY_DELAYS) - 1)
+                delay = self.RECORD_AUDIO_RETRY_DELAYS[delay_index]
+                print(
+                    f"\t参考音频连接暂时失败，{delay:g} 秒后重试 "
+                    f"（{attempt + 1}/{self.RECORD_AUDIO_DOWNLOAD_ATTEMPTS}）"
+                )
+                time.sleep(delay)
         return None
+
+    @staticmethod
+    def _record_audio_download_is_retryable(exc: Exception) -> bool:
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in (408, 425, 429, 500, 502, 503, 504)
+        return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError))
 
     def _dismiss_record_popup(self):
         try:

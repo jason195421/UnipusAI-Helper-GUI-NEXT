@@ -842,6 +842,50 @@ class QuestionIntegrityTests(QuietTests):
         self.assertTrue(parser.incomplete)
 
 
+class RecordAudioDownloadTests(QuietTests):
+    def _executor_and_url(self):
+        executor = m.AnswerExecutor(MagicMock())
+        url = f'https://audio.test/record-{id(executor)}.mp3'
+        executor.RECORD_AUDIO_CACHE.pop(url, None)
+        self.addCleanup(executor.RECORD_AUDIO_CACHE.pop, url, None)
+        return executor, url
+
+    def test_retries_connection_refusal_and_caches_success(self):
+        executor, url = self._executor_and_url()
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'role audio'
+        refused = m.urllib.error.URLError(ConnectionRefusedError(10061, 'connection refused'))
+        with patch.object(m.urllib.request, 'urlopen', side_effect=[refused, response]) as urlopen, \
+                patch.object(m.time, 'sleep') as sleep:
+            self.assertEqual(executor._download_record_audio(url), b'role audio')
+
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(executor.RECORD_AUDIO_RETRY_DELAYS[0])
+        self.assertEqual(executor._download_record_audio(url), b'role audio')
+        self.assertEqual(urlopen.call_count, 2)
+
+    def test_stops_after_retry_limit_and_does_not_cache_failure(self):
+        executor, url = self._executor_and_url()
+        refused = m.urllib.error.URLError(ConnectionRefusedError(10061, 'connection refused'))
+        with patch.object(m.urllib.request, 'urlopen', side_effect=refused) as urlopen, \
+                patch.object(m.time, 'sleep') as sleep:
+            self.assertIsNone(executor._download_record_audio(url))
+
+        self.assertEqual(urlopen.call_count, executor.RECORD_AUDIO_DOWNLOAD_ATTEMPTS)
+        self.assertEqual(sleep.call_count, executor.RECORD_AUDIO_DOWNLOAD_ATTEMPTS - 1)
+        self.assertNotIn(url, executor.RECORD_AUDIO_CACHE)
+
+    def test_does_not_retry_permanent_http_errors(self):
+        executor, url = self._executor_and_url()
+        not_found = m.urllib.error.HTTPError(url, 404, 'not found', None, None)
+        with patch.object(m.urllib.request, 'urlopen', side_effect=not_found) as urlopen, \
+                patch.object(m.time, 'sleep') as sleep:
+            self.assertIsNone(executor._download_record_audio(url))
+
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+
 class MaterialTests(QuietTests):
     def media_solver(self):
         solver = solver_stub()

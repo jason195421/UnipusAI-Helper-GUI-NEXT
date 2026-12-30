@@ -31,6 +31,9 @@ const RECORD_MIN_SCORE: f64 = 60.0;
 const RECORD_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 const RECORD_POLL: Duration = Duration::from_millis(250);
 const ORAL_ALOUD_TIMEOUT: Duration = Duration::from_secs(420);
+const RECORD_AUDIO_DOWNLOAD_ATTEMPTS: usize = 3;
+const RECORD_AUDIO_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(400), Duration::from_secs(1)];
 
 const RECORD_BUTTON_SELECTORS: [&str; 6] = [
     ".record-icon.button-record",
@@ -1219,27 +1222,27 @@ fn download_record_audio(url: &str) -> Result<Vec<u8>> {
         .build()
         .context("创建录音素材下载运行时失败")?;
     let bytes = runtime.block_on(async {
-        let response = client
-            .get(url)
-            .header(
-                reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-            )
-            .header(reqwest::header::REFERER, "https://ucontent.unipus.cn/")
-            .send()
-            .await?
-            .error_for_status()?;
-        if response.content_length().is_some_and(|length| length > 32 * 1024 * 1024) {
-            bail!("录音素材超过 32 MiB");
+        for attempt in 0..RECORD_AUDIO_DOWNLOAD_ATTEMPTS {
+            match download_record_audio_once(&client, url).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(error)
+                    if attempt + 1 < RECORD_AUDIO_DOWNLOAD_ATTEMPTS
+                        && is_retryable_record_audio_error(&error) =>
+                {
+                    let delay =
+                        RECORD_AUDIO_RETRY_DELAYS[attempt.min(RECORD_AUDIO_RETRY_DELAYS.len() - 1)];
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        max_attempts = RECORD_AUDIO_DOWNLOAD_ATTEMPTS,
+                        error = %error,
+                        "参考音频连接暂时失败，准备重试"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let bytes = response.bytes().await?.to_vec();
-        if bytes.is_empty() {
-            bail!("录音素材为空");
-        }
-        if bytes.len() > 32 * 1024 * 1024 {
-            bail!("录音素材超过 32 MiB");
-        }
-        Ok::<_, anyhow::Error>(bytes)
+        unreachable!("audio download loop returns on success or final failure")
     })?;
     let mut cache = RECORD_AUDIO_CACHE.lock();
     if cache.len() >= 64 {
@@ -1247,6 +1250,44 @@ fn download_record_audio(url: &str) -> Result<Vec<u8>> {
     }
     cache.insert(url.to_owned(), bytes.clone());
     Ok(bytes)
+}
+
+async fn download_record_audio_once(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        )
+        .header(reqwest::header::REFERER, "https://ucontent.unipus.cn/")
+        .send()
+        .await?
+        .error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > 32 * 1024 * 1024)
+    {
+        bail!("录音素材超过 32 MiB");
+    }
+    let bytes = response.bytes().await?.to_vec();
+    if bytes.is_empty() {
+        bail!("录音素材为空");
+    }
+    if bytes.len() > 32 * 1024 * 1024 {
+        bail!("录音素材超过 32 MiB");
+    }
+    Ok(bytes)
+}
+
+fn is_retryable_record_audio_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+        error.is_connect()
+            || error.is_timeout()
+            || error.is_body()
+            || error.status().is_some_and(|status| {
+                status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -1536,6 +1577,31 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn download_record_audio_retries_transient_http_failures() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [("503 Service Unavailable", ""), ("200 OK", "mp3")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let bytes = download_record_audio(&format!("http://{address}/line.mp3")).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"mp3");
     }
 
     #[test]
