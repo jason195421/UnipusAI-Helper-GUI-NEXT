@@ -1664,12 +1664,32 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_depends_on_voice_rate_and_max_seconds() {
-        let base = cache_key("hello", "", "+0%", 110.0);
-        assert_eq!(base, cache_key("hello", "", "+0%", 110.0));
-        assert_ne!(base, cache_key("hello", "en-US-GuyNeural", "+0%", 110.0));
-        assert_ne!(base, cache_key("hello", "", "+10%", 110.0));
-        assert_ne!(base, cache_key("hello", "", "+0%", 120.0));
+    fn cache_key_depends_on_voice_rate_duration_and_service() {
+        fn key(voice: &str, rate: &str, max_seconds: f64, service: (&str, &str, &str)) -> u64 {
+            cache_key(
+                "hello",
+                voice,
+                rate,
+                max_seconds,
+                service.0,
+                service.1,
+                service.2,
+            )
+        }
+
+        let service = ("openai", "http://localhost:8880/v1", "tts-1");
+        let local_service = ("local", service.1, service.2);
+        let other_endpoint = (service.0, "http://localhost:9999/v1", service.2);
+        let other_model = (service.0, service.1, "other-model");
+        let base = key("", "+0%", 110.0, service);
+
+        assert_eq!(base, key("", "+0%", 110.0, service));
+        assert_ne!(base, key("en-US-GuyNeural", "+0%", 110.0, service));
+        assert_ne!(base, key("", "+10%", 110.0, service));
+        assert_ne!(base, key("", "+0%", 120.0, service));
+        assert_ne!(base, key("", "+0%", 110.0, local_service));
+        assert_ne!(base, key("", "+0%", 110.0, other_endpoint));
+        assert_ne!(base, key("", "+0%", 110.0, other_model));
     }
 
     #[test]
