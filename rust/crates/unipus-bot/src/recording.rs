@@ -1249,7 +1249,7 @@ fn download_record_audio(raw_url: &str) -> Result<Vec<u8>> {
         .context("创建录音素材下载运行时失败")?;
     let bytes = runtime.block_on(async {
         for attempt in 0..RECORD_AUDIO_DOWNLOAD_ATTEMPTS {
-            match download_record_audio_once(&client, url).await {
+            match download_record_audio_once(&client, &url).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(error)
                     if attempt + 1 < RECORD_AUDIO_DOWNLOAD_ATTEMPTS

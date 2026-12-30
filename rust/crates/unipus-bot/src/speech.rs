@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use unipus_core::config::Config;
 use unipus_strategies::handlers::video::VideoTranscriber;
