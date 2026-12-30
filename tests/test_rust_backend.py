@@ -13,6 +13,10 @@ class RustBackendIntegrationTests(unittest.TestCase):
         self.assertEqual(rust.normalize_skip_record_mode(True), "all")
         self.assertEqual(rust.normalize_true_false("不正确"), "F")
         self.assertEqual(
+            rust.format_numbered(["suggested playlist", " 60%", "   ", None, "umbrella term"]),
+            "1.suggested playlist 2. 60% 5.umbrella term",
+        )
+        self.assertEqual(
             rust.keyword_positions(
                 "Product innovation matters. Education quality supports people.",
                 ["Product innovation", "Education quality"],
@@ -40,6 +44,8 @@ class RustBackendIntegrationTests(unittest.TestCase):
             speaking_intent=None,
             recording_limit_seconds=None,
         )
+        self.assertTrue(rust.is_record_question(question))
+        self.assertTrue(rust.is_follow_aloud_question(question))
         self.assertTrue(rust.should_skip_record_question(question, "follow_aloud"))
         self.assertTrue(rust.should_skip_publish_group_fast("vocabulary_group", "follow_aloud"))
         self.assertIsNone(rust.should_skip_publish_group_fast("free_answer", "follow_aloud"))

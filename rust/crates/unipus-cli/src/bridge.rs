@@ -131,6 +131,10 @@ fn dispatch(request: &Value, state: &mut BridgeState) -> Result<Value> {
             Ok(json!({"low": low, "high": high, "label": label}))
         }
         "accuracy.normalize_tf" => Ok(json!(accuracy::normalize_tf(string(request, "answer")?))),
+        "accuracy.format_numbered" => {
+            let values = serde_json::from_value::<Vec<String>>(field(request, "values")?.clone())?;
+            Ok(json!(accuracy::format_numbered(&values)))
+        }
         "accuracy.effective_threshold" => {
             let range = field(request, "target_range")?
                 .as_array()
@@ -290,14 +294,43 @@ fn dispatch(request: &Value, state: &mut BridgeState) -> Result<Value> {
                 unipus_core::record_skip::should_skip_publish_group_fast(group_type, mode),
             )?)
         }
-        "record.should_skip_question" => {
+        "record.is_record_question"
+        | "record.is_follow_aloud_question"
+        | "record.should_skip_question" => {
+            let question: Question = serde_json::from_value(field(request, "question")?.clone())?;
+            if op == "record.is_record_question" {
+                return Ok(json!(unipus_core::record_skip::is_record_question(
+                    &question
+                )));
+            }
+            if op == "record.is_follow_aloud_question" {
+                return Ok(json!(unipus_core::record_skip::is_follow_aloud_question(
+                    &question
+                )));
+            }
             let raw = request.get("mode").cloned().unwrap_or(Value::Null);
             let mode = SkipRecordMode::parse(&raw)
                 .map_err(|_| anyhow!("skip_record_mode 必须是 off、follow_aloud 或 all"))?;
-            let question: Question = serde_json::from_value(field(request, "question")?.clone())?;
             Ok(json!(
                 unipus_core::record_skip::should_skip_record_question(&question, mode)
             ))
+        }
+        "text.best_sentence_positions" => {
+            let sentences =
+                serde_json::from_value::<Vec<String>>(field(request, "sentences")?.clone())?;
+            let options =
+                serde_json::from_value::<Vec<String>>(field(request, "options")?.clone())?;
+            let sentence_refs = sentences.iter().map(String::as_str).collect::<Vec<_>>();
+            let option_refs = options.iter().map(String::as_str).collect::<Vec<_>>();
+            let minimum = request
+                .get("minimum_score")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.34);
+            Ok(serde_json::to_value(text::best_sentence_positions(
+                &sentence_refs,
+                &option_refs,
+                minimum,
+            ))?)
         }
         "text.keyword_positions" => {
             let corpus = string(request, "corpus")?;

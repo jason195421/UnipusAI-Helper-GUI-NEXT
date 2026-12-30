@@ -24,8 +24,8 @@ Rust workspace 位于 `rust/`，当前包含七个 crate。Rust CLI 已支持登
 ## 桌面接入与 Python 清理边界
 
 - 桌面入口的目标正确率解析与控分、录音题跳过、文本匹配、课程学习记录计分与叶子核验、任务可选性、浏览器名称归一化现通过 `unipus_helper/rust_backend.py` 调用 Rust JSON-lines sidecar。控分控制器状态保存在长期运行的 Rust 进程内。
-- `course_catalog.py` 仍负责 Selenium 页面脚本、导航和 UI 适配。`READ_GRADING_JS` 仍作为浏览器内脚本常量保留在 Python 侧，脚本运行后的学习记录解析和任务关联交给 Rust。
-- Python 实现暂时保留，供兼容入口、Android 运行时和现有 Python 测试使用。待这些调用路径也完成切换并验证后，再按模块删除。
+- `course_catalog.py` 仍负责 Selenium 页面脚本、导航和 UI 适配。`READ_GRADING_JS` 从 Rust crate 提供，脚本运行后的学习记录解析和任务关联也交给 Rust。
+- 已替换模块中的 Python 算法已删除；`accuracy_control.py`、`record_skip.py`、`task_grading.py` 和 `text_matching.py` 仅保留兼容导出。Android Python 配置运行时仍保留目标正确率和跳过模式的本地归一化，因为 Android 尚未接入桌面 Rust sidecar。
 - Windows 与 macOS 桌面构建均会编译或下载 Rust CLI，并把它放入桌面包。macOS 按 arm64 / x64 分别编译，`.app` 将 sidecar 放在 `Contents/Resources/rust/`。
 - QML / QObject 启动和桥接、Selenium 驱动适配、WPF 界面和录音平台接口仍由 Python、C# 或平台代码承载。
 

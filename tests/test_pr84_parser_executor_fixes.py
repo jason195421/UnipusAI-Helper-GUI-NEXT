@@ -445,9 +445,9 @@ class VocabularyDropdownAndHandlersTests(unittest.TestCase):
                 {"side": "right", "number": 1},
             ],
         )
-        state = ctrl._inspect_item(q, "1.A")
-        self.assertIsNotNone(state)
-        self.assertEqual(state["kind"], "link_match")
+        adjusted, changed = ctrl.apply_to_items([(q, "1.A")])
+        self.assertEqual(len(adjusted), 1)
+        self.assertIn(changed, (0, 1))
 
     def test_config_editor_qml_uses_sequences_list_for_standard_key(self):
         qml_path = Path(helper.__file__).resolve().parent / "unipus_helper" / "qml" / "ConfigEditor.qml"

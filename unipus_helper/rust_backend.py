@@ -236,6 +236,11 @@ def normalize_true_false(answer: str) -> str:
 _normalize_tf = normalize_true_false
 
 
+def format_numbered(values: list[Any] | tuple[Any, ...]) -> str:
+    normalized = [str(value or "") for value in values]
+    return str(rust_call("accuracy.format_numbered", values=normalized))
+
+
 def normalize_skip_record_mode(raw: Any) -> str:
     return str(rust_call("record.normalize_mode", raw=raw))
 
@@ -296,6 +301,14 @@ def _question_wire(question: Any) -> dict[str, Any]:
     }
 
 
+def is_record_question(question: Any) -> bool:
+    return bool(rust_call("record.is_record_question", question=_question_wire(question)))
+
+
+def is_follow_aloud_question(question: Any) -> bool:
+    return bool(rust_call("record.is_follow_aloud_question", question=_question_wire(question)))
+
+
 def should_skip_record_question(question: Any, mode: Any) -> bool:
     return bool(rust_call("record.should_skip_question", question=_question_wire(question), mode=mode))
 
@@ -303,6 +316,13 @@ def should_skip_record_question(question: Any, mode: Any) -> bool:
 def should_skip_publish_group_fast(group_type: str, mode: Any) -> bool | None:
     value = rust_call("record.should_skip_group", group_type=group_type or "", mode=mode)
     return value if isinstance(value, bool) else None
+
+
+def best_sentence_positions(sentences: list[str] | tuple[str, ...],
+                            option_texts: list[str] | tuple[str, ...],
+                            minimum_score: float = 0.34) -> list[int] | None:
+    return rust_call("text.best_sentence_positions", sentences=list(sentences),
+                     options=list(option_texts), minimum_score=minimum_score)
 
 
 def keyword_positions(corpus: str, option_texts: list[str] | tuple[str, ...],
@@ -400,21 +420,30 @@ def _merge_task_results(tasks: list[dict[str, Any]], values: list[dict[str, Any]
                     task[key] = value[key]
 
 
-def assign_task_records(tasks: list[dict[str, Any]], index: RustIndex) -> None:
+def _index_entries(index: Any) -> list[Any]:
+    if isinstance(index, RustIndex):
+        return index.entries
+    return [
+        [[str(key[0]), [str(part) for part in key[1]], str(key[2])], value]
+        for key, value in index.items()
+    ]
+
+
+def assign_task_records(tasks: list[dict[str, Any]], index: RustIndex | dict) -> None:
     values = rust_call("grading.assign_task_records", tasks=[_task_wire(task) for task in tasks],
-                       index=index.entries)
+                       index=_index_entries(index))
     _merge_task_results(tasks, values)
 
 
-def assign_task_scoring(tasks: list[dict[str, Any]], index: RustIndex) -> None:
+def assign_task_scoring(tasks: list[dict[str, Any]], index: RustIndex | dict) -> None:
     values = rust_call("grading.assign_task_scoring", tasks=[_task_wire(task) for task in tasks],
-                       index=index.entries)
+                       index=_index_entries(index))
     _merge_task_results(tasks, values)
 
 
-def attach_task_leaves(tasks: list[dict[str, Any]], index: RustIndex) -> None:
+def attach_task_leaves(tasks: list[dict[str, Any]], index: RustIndex | dict) -> None:
     values = rust_call("grading.attach_task_leaves", tasks=[_task_wire(task) for task in tasks],
-                       index=index.entries)
+                       index=_index_entries(index))
     _merge_task_results(tasks, values, leaves=True)
 
 
@@ -442,20 +471,46 @@ def leaf_detail_rows(leaves: list[dict[str, Any]], fresh_progress=None) -> list[
 
 
 def leaf_excluded_text(excluded: list[dict[str, Any]], limit: int = 3) -> str:
-    return str(rust_call("grading.leaf_excluded_text", excluded=excluded, limit=limit))
+    values = [{
+        "nodeId": str(item.get("nodeId", item.get("node_id", "")) or ""),
+        "tabType": str(item.get("tabType", item.get("tab_type", "")) or ""),
+        "name": str(item.get("name") or ""),
+        "finishProgress": item.get("finishProgress", item.get("finish_progress")),
+        "excludedReason": str(item.get("excludedReason", item.get("excluded_reason", "")) or ""),
+    } for item in (excluded or [])]
+    return str(rust_call("grading.leaf_excluded_text", excluded=values, limit=limit))
 
 
 def leaf_pending_text(pending: list[dict[str, Any]], limit: int = 5) -> str:
-    return str(rust_call("grading.leaf_pending_text", pending=pending, limit=limit))
+    values = [{
+        "nodeId": str(item.get("nodeId", item.get("node_id", "")) or ""),
+        "tabType": str(item.get("tabType", item.get("tab_type", "")) or ""),
+        "name": str(item.get("name") or ""),
+    } for item in (pending or [])]
+    return str(rust_call("grading.leaf_pending_text", pending=values, limit=limit))
 
 
 def find_unlinked_study_records(units, tasks, unit_names=None):
-    return rust_call("grading.find_unlinked_study_records", units=units,
-                     tasks=[_task_wire(task) for task in tasks], unit_names=unit_names)
+    values = rust_call("grading.find_unlinked_study_records", units=units,
+                       tasks=[_task_wire(task) for task in tasks], unit_names=unit_names)
+    return [{
+        "unit_id": item.get("unitId", item.get("unit_id", "")),
+        "unit_name": item.get("unitName", item.get("unit_name", "")),
+        "module": item.get("module", ""),
+        "count": item.get("count", 0),
+        "items": item.get("items", []),
+    } for item in values]
 
 
 def format_unlinked_study_record_warnings(groups, sample_limit=2):
-    return rust_call("grading.format_unlinked_study_record_warnings", groups=groups,
+    values = [{
+        "unitId": item.get("unit_id", item.get("unitId", "")),
+        "unitName": item.get("unit_name", item.get("unitName", "")),
+        "module": item.get("module", ""),
+        "count": item.get("count", 0),
+        "items": item.get("items", []),
+    } for item in (groups or [])]
+    return rust_call("grading.format_unlinked_study_record_warnings", groups=values,
                      sample_limit=sample_limit)
 
 
