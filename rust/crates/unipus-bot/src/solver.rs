@@ -1658,6 +1658,16 @@ mod tests {
         }
     }
 
+    fn test_solver_with_tts(driver: FakeDriver, answer: &str) -> Solver {
+        Solver::with_answerer_and_speech(
+            Arc::new(driver),
+            Arc::new(FixedAnswerer {
+                answer: answer.to_owned(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(TtsEngine::new("edge", "", "", "+0%")),
+        )
+    }
     fn test_solver(driver: FakeDriver, answer: &str) -> Solver {
         test_solver_from_driver(Arc::new(driver), answer)
     }
@@ -1735,7 +1745,7 @@ mod tests {
 
     #[test]
     fn answer_intent_requests_a_ready_to_read_script() {
-        let solver = test_solver(FakeDriver::new(), "I enjoy learning English.");
+        let solver = test_solver_with_tts(FakeDriver::new(), "I enjoy learning English.");
         let mut question = Question::new(
             1,
             "Describe a useful study habit.",
